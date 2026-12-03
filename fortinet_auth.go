@@ -370,7 +370,12 @@ func (a *fortinetAuthentication) processAuthenticationResponse(
 			return nil, nil, markTerminal(parseErr)
 		}
 		if form == nil {
-			return nil, nil, newRetryableAuthenticationError(E.New("logincheck returned neither SVPNCOOKIE nor a challenge"), rejectedCacheKeys...)
+			switch strings.TrimPrefix(strings.ToLower(parseFortinetHTMLErrorKey(httpResponse.body)), "sslvpn_login_") {
+			case "permission_denied", "unknown_user":
+				return nil, nil, newRetryableAuthenticationError(E.New("logincheck returned neither SVPNCOOKIE nor a challenge"), rejectedCacheKeys...)
+			default:
+				return nil, nil, newRetryableAuthenticationError(E.New("logincheck returned neither SVPNCOOKIE nor a challenge"))
+			}
 		}
 		a.access.Lock()
 		a.currentForm = form

@@ -290,6 +290,40 @@ func parseFortinetHostCheckAction(content []byte) (string, bool, error) {
 	return action, action != "", nil
 }
 
+func parseFortinetHTMLErrorKey(content []byte) string {
+	document, parseErr := html.Parse(bytes.NewReader(content))
+	if parseErr != nil {
+		return ""
+	}
+	var errorKey string
+	var walk func(*html.Node)
+	walk = func(node *html.Node) {
+		if errorKey != "" {
+			return
+		}
+		if node.Type == html.CommentNode {
+			for line := range strings.SplitSeq(node.Data, "\n") {
+				name, value, loaded := strings.Cut(strings.TrimSpace(line), "=")
+				if loaded && strings.EqualFold(strings.TrimSpace(name), "sslvpnerrmsgkey") {
+					value = strings.TrimSpace(value)
+					if value != "" {
+						errorKey = value
+						return
+					}
+				}
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+			if errorKey != "" {
+				return
+			}
+		}
+	}
+	walk(document)
+	return errorKey
+}
+
 func encodeFortinetAuthenticationResponse(
 	form *fortinetAuthenticationForm,
 	response *authenticationResponse,
