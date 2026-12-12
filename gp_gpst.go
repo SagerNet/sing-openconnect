@@ -15,6 +15,7 @@ import (
 
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -31,13 +32,14 @@ const (
 var gpstStartMarker = [12]byte{'S', 'T', 'A', 'R', 'T', '_', 'T', 'U', 'N', 'N', 'E', 'L'}
 
 type gpstChannelConfig struct {
-	Client     *Client
+	Logger     logger.ContextLogger
+	Network    *clientNetwork
 	Snapshot   gpSessionSnapshot
 	TunnelPath string
 	MTU        int
 	DPD        time.Duration
 	Keepalive  time.Duration
-	Deliver    func(packetBuffer *buf.Buffer)
+	Deliver    func(ctx context.Context, packetBuffer *buf.Buffer)
 }
 
 type gpstChannel struct {
@@ -59,9 +61,6 @@ type gpstChannel struct {
 }
 
 func newGPSTChannel(ctx context.Context, config gpstChannelConfig) (*gpstChannel, error) {
-	if config.Client == nil || config.Client.tlsConfig == nil {
-		return nil, E.New("GPST channel requires an initialized client")
-	}
 	if config.Snapshot.serverURL == nil || config.Snapshot.serverURL.Hostname() == "" {
 		return nil, E.New("GPST channel requires a gateway URL")
 	}
@@ -235,22 +234,17 @@ func appendGPSTFrame(frames []byte, etherType uint16, payload []byte) []byte {
 // /tmp/openconnect/gpst.c:gpst_connect() sends a headerless GET with only user/authcookie and requires the exact twelve-byte START_TUNNEL marker.
 func (c *gpstChannel) connect() (*tls.Conn, error) {
 	gatewayHostname := c.config.Snapshot.serverURL.Hostname()
-	gatewayPortText := effectiveGPPort(c.config.Snapshot.serverURL)
-	gatewayPort, err := strconv.ParseUint(gatewayPortText, 10, 16)
-	if err != nil || gatewayPort == 0 {
-		return nil, markTerminal(E.New("gateway has an invalid GPST port"))
+	gatewayPort, err := endpointPort(c.config.Snapshot.serverURL)
+	if err != nil {
+		return nil, markTerminal(err)
 	}
-	dialer := c.config.Client.options.Dialer
-	destination := M.ParseSocksaddrHostPort(peerDestinationHost(c.config.Snapshot.authenticatedAddress.Unmap(), gatewayHostname), uint16(gatewayPort))
+	dialer := c.config.Network.dialer
+	destination := M.ParseSocksaddrHostPort(peerDestinationHost(c.config.Snapshot.authenticatedAddress.Unmap(), gatewayHostname), gatewayPort)
 	rawConnection, err := dialer.DialContext(c.ctx, N.NetworkTCP, destination)
 	if err != nil {
 		return nil, E.Cause(err, "connect GPST TCP transport")
 	}
-	tlsConfig := c.config.Client.tlsConfig.Clone()
-	if tlsConfig.ServerName == "" {
-		tlsConfig.ServerName = gatewayHostname
-	}
-	tlsConfig.NextProtos = nil
+	tlsConfig := c.config.Network.tlsConfiguration(gatewayHostname)
 	connection := tls.Client(rawConnection, tlsConfig)
 	err = connection.HandshakeContext(c.ctx)
 	if err != nil {
@@ -367,15 +361,15 @@ func (c *gpstChannel) readLoop() {
 		switch etherType {
 		case 0:
 			packetBuffer.Release()
-			if (one != 0 || zero != 0) && c.config.Client.options.Logger != nil {
-				c.config.Client.options.Logger.DebugContext(c.ctx, "Ignoring non-zero GPST DPD/keepalive trailer")
+			if (one != 0 || zero != 0) && c.config.Logger != nil {
+				c.config.Logger.DebugContext(c.ctx, "Ignoring non-zero GPST DPD/keepalive trailer")
 			}
 		case gpstIPv4EtherType, gpstIPv6EtherType:
-			if (one != 1 || zero != 0) && c.config.Client.options.Logger != nil {
-				c.config.Client.options.Logger.DebugContext(c.ctx, "Accepting GPST data frame with a non-standard trailer")
+			if (one != 1 || zero != 0) && c.config.Logger != nil {
+				c.config.Logger.DebugContext(c.ctx, "Accepting GPST data frame with a non-standard trailer")
 			}
 			if c.config.Deliver != nil {
-				c.config.Deliver(packetBuffer)
+				c.config.Deliver(c.ctx, packetBuffer)
 			} else {
 				packetBuffer.Release()
 			}

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"net"
@@ -20,11 +19,9 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 )
 
 const (
-	ncONCPConnectTimeout        = 30 * time.Second
 	ncONCPMaximumHTTPStatusLine = 8 * 1024
 	ncONCPMaximumHTTPHeaders    = 64 * 1024
 	ncONCPMaximumKMPPayload     = 65535
@@ -84,58 +81,24 @@ type ncESPParameters struct {
 // /tmp/openconnect/oncp.c:oncp_connect opens a pinned TLS connection, sends a bodyless HTTP request declaring Content-Length 256, and retains the connection as the oNCP byte stream.
 func openNCONCPConnection(
 	ctx context.Context,
-	client *Client,
+	profile *clientProfile,
 	snapshot ncSessionSnapshot,
 	localHostname string,
 ) (*ncONCPConnection, *ncTunnelConfiguration, error) {
-	serverPort, err := ncURLPort(snapshot.serverURL)
+	serverPort, err := endpointPort(snapshot.serverURL)
 	if err != nil {
 		return nil, nil, markTerminal(err)
 	}
-	destinationHost := snapshot.serverURL.Hostname()
-	if snapshot.acceptedAddress.IsValid() {
-		destinationHost = snapshot.acceptedAddress.String()
-	}
-	destination := M.ParseSocksaddrHostPort(destinationHost, serverPort)
-	dialer := client.options.Dialer
-	rawConnection, err := dialer.DialContext(ctx, N.NetworkTCP, destination)
+	setup, err := profile.network.dialTunnelTLS(ctx, snapshot.serverURL.Hostname(), snapshot.acceptedAddress, serverPort, "Network Connect oNCP")
 	if err != nil {
-		return nil, nil, E.Cause(err, "connect Network Connect oNCP TCP transport")
+		return nil, nil, err
 	}
+	defer setup.abort()
 	if !snapshot.acceptedAddress.IsValid() {
-		snapshot.acceptedAddress = client.connectionPeerAddress(rawConnection)
+		snapshot.acceptedAddress = profile.network.connectionPeerAddress(setup.conn)
 	}
-	setupComplete := false
-	defer func() {
-		if !setupComplete {
-			_ = rawConnection.Close()
-		}
-	}()
-	stopCancellation := context.AfterFunc(ctx, func() {
-		_ = rawConnection.Close()
-	})
-	defer stopCancellation()
-	deadline := time.Now().Add(ncONCPConnectTimeout)
-	contextDeadline, hasDeadline := ctx.Deadline()
-	if hasDeadline && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
-	err = rawConnection.SetDeadline(deadline)
-	if err != nil {
-		return nil, nil, E.Cause(err, "set Network Connect oNCP connection deadline")
-	}
-	tlsConfiguration := client.tlsConfig.Clone()
-	if tlsConfiguration.ServerName == "" {
-		tlsConfiguration.ServerName = snapshot.serverURL.Hostname()
-	}
-	tlsConfiguration.NextProtos = []string{"http/1.1"}
-	tlsConnection := tls.Client(rawConnection, tlsConfiguration)
-	err = tlsConnection.HandshakeContext(ctx)
-	if err != nil {
-		return nil, nil, E.Cause(err, "handshake Network Connect oNCP TLS transport")
-	}
-	connection := &ncONCPConnection{Conn: tlsConnection, reader: bufio.NewReader(tlsConnection)}
-	request, err := buildNCONCPRequest(client, snapshot)
+	connection := &ncONCPConnection{Conn: setup.conn, reader: bufio.NewReader(setup.conn)}
+	request, err := buildNCONCPRequest(profile, snapshot)
 	if err != nil {
 		return nil, nil, markTerminal(err)
 	}
@@ -174,7 +137,7 @@ func openNCONCPConnection(
 	if err != nil {
 		return nil, nil, err
 	}
-	configuration, response, err := parseNCONCPInitialConfiguration(client, snapshot.acceptedAddress, configurationMessage)
+	configuration, response, err := parseNCONCPInitialConfiguration(profile, snapshot.acceptedAddress, configurationMessage)
 	clear(configurationMessage)
 	if err != nil {
 		return nil, nil, err
@@ -185,20 +148,18 @@ func openNCONCPConnection(
 		destroyNCTunnelConfiguration(configuration)
 		return nil, nil, err
 	}
-	err = tlsConnection.SetDeadline(time.Time{})
-	if err != nil {
+	if err = setup.finish(); err != nil {
 		destroyNCTunnelConfiguration(configuration)
-		return nil, nil, E.Cause(err, "clear Network Connect oNCP connection deadline")
+		return nil, nil, err
 	}
 	if len(pendingPackets) > 0 {
 		connection.pending = newPacketBufferFrom(pendingPackets)
 		clear(pendingPackets)
 	}
-	setupComplete = true
 	return connection, configuration, nil
 }
 
-func buildNCONCPRequest(client *Client, snapshot ncSessionSnapshot) ([]byte, error) {
+func buildNCONCPRequest(profile *clientProfile, snapshot ncSessionSnapshot) ([]byte, error) {
 	targetURL := cloneNCURL(snapshot.serverURL)
 	targetURL.Path = "/dana/js"
 	targetURL.RawPath = ""
@@ -226,7 +187,7 @@ func buildNCONCPRequest(client *Client, snapshot ncSessionSnapshot) ([]byte, err
 	request.WriteString("POST /dana/js?prot=1&svc=4 HTTP/1.1\r\nConnection: close\r\nHost: ")
 	request.WriteString(snapshot.serverURL.Host)
 	request.WriteString("\r\nUser-Agent: ")
-	request.WriteString(ncUserAgent(client))
+	request.WriteString(ncUserAgent(profile))
 	request.WriteString("\r\nCookie: ")
 	request.WriteString(strings.Join(encodedCookies, "; "))
 	request.WriteString("\r\nNCP-Version: 3\r\nContent-Length: 256\r\n\r\n")
@@ -523,7 +484,7 @@ func encodeNCONCPTLV(identifier uint16, content []byte) []byte {
 }
 
 func parseNCONCPInitialConfiguration(
-	client *Client,
+	profile *clientProfile,
 	acceptedAddress netip.Addr,
 	message []byte,
 ) (*ncTunnelConfiguration, []byte, error) {
@@ -541,7 +502,7 @@ func parseNCONCPInitialConfiguration(
 	configuration.configuration.RemoteAddress = acceptedAddress.Unmap()
 	configuration.configuration = normalizeTunnelConfiguration(
 		configuration.configuration,
-		client.options.IPv6Disabled,
+		profile.ipv6Disabled,
 	)
 	responsePayload := encodeNCONCPMTUControlPayload(configuration.configuration.MTU)
 	response, err := encodeNCONCPKMP(ncONCPKMPControl, responsePayload)
@@ -551,18 +512,18 @@ func parseNCONCPInitialConfiguration(
 		espParameters.clear()
 		return nil, nil, err
 	}
-	if !client.options.NoUDP && acceptedAddress.Is4() {
+	if !profile.noUDP && acceptedAddress.Is4() {
 		espConfiguration, espResponse, espErr := prepareNCONCPESP(acceptedAddress, espParameters)
 		if espErr == nil && espConfiguration != nil {
 			configuration.esp = espConfiguration
 			response = append(response, espResponse...)
 			clear(espResponse)
-		} else if espErr != nil && client.options.Logger != nil {
-			client.options.Logger.WarnContext(client.options.Context, "Ignoring unusable Network Connect ESP configuration; using oNCP/TLS: ", espErr)
+		} else if espErr != nil && profile.logger != nil {
+			profile.logger.WarnContext(profile.ctx, "Ignoring unusable Network Connect ESP configuration; using oNCP/TLS: ", espErr)
 		}
 	}
-	if configuration.esp != nil && client.options.DPDInterval > 0 {
-		configuration.esp.dpd = client.options.DPDInterval
+	if configuration.esp != nil && profile.dpdInterval > 0 {
+		configuration.esp.dpd = profile.dpdInterval
 	}
 	espParameters.clear()
 	return configuration, response, nil

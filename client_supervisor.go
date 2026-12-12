@@ -18,7 +18,6 @@ const (
 type clientSession interface {
 	Start() error
 	Done() <-chan error
-	WriteDataPackets(packets [][]byte) error
 	WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error
 	Fail(err error)
 	Close() error
@@ -76,292 +75,146 @@ func classifyClientSessionError(err error) clientSessionErrorClass {
 
 func (c *Client) runSupervisor(ctx context.Context) {
 	defer close(c.supervisorDone)
-	defer c.closeSupervisorState()
-	var sessionState obtainedSession
-	backoff := clientReconnectInitialBackoff
-	established := false
-	pendingRekeyEvent := false
-	reconnecting := false
-	var reconnectTimeoutRemaining time.Duration
-	for {
-		if ctx.Err() != nil || c.isClosed() {
-			_ = closeObtainedSession(sessionState)
-			return
-		}
-		if !c.waitResumed(ctx) {
-			_ = closeObtainedSession(sessionState)
-			return
-		}
-		if sessionState == nil {
-			obtained, err := c.obtainSession(ctx)
-			if err != nil {
-				if ctx.Err() != nil || c.isClosed() {
-					return
-				}
-				c.handleRetryableAuthenticationError(err)
-				if classifyClientSessionError(err) == clientSessionErrorTerminal {
-					c.setTerminalError(err)
-					return
-				}
-				if c.options.Logger != nil {
-					c.options.Logger.DebugContext(ctx, "session setup failed; retrying in ", backoff, ": ", err)
-				}
-				if !c.waitClientReconnectBackoff(ctx, backoff, reconnecting, &reconnectTimeoutRemaining) {
-					return
-				}
-				backoff = nextClientReconnectBackoff(backoff)
-				continue
-			}
-			if obtained == nil {
-				c.setTerminalError(E.Extend(ErrProtocolNotSupported, "flavor returned an empty obtained session"))
-				return
-			}
-			sessionState = obtained
-		}
-		session, err := c.frontend.ConnectTunnel(ctx, sessionState)
-		if err != nil {
-			if E.IsMulti(err, ErrSessionRejected) {
-				_ = closeObtainedSession(sessionState)
-				sessionState = nil
-				pendingRekeyEvent = false
-				if c.options.Logger != nil {
-					c.options.Logger.DebugContext(ctx, "tunnel session was rejected; retrying in ", backoff, ": ", err)
-				}
-				if !c.waitClientReconnectBackoff(ctx, backoff, reconnecting, &reconnectTimeoutRemaining) {
-					return
-				}
-				backoff = nextClientReconnectBackoff(backoff)
-				continue
-			}
-			_, rekeyRequested := E.Cast[*sessionRekeyError](err)
-			if rekeyRequested {
-				pendingRekeyEvent = true
-				backoff = clientReconnectInitialBackoff
-				continue
-			}
-			if ctx.Err() != nil || c.isClosed() {
-				_ = closeObtainedSession(sessionState)
-				return
-			}
-			if c.handleRetryableAuthenticationError(err) {
-				_ = closeObtainedSession(sessionState)
-				sessionState = nil
-				pendingRekeyEvent = false
-				backoff = clientReconnectInitialBackoff
-				if c.options.Logger != nil {
-					c.options.Logger.DebugContext(ctx, "authentication was rejected; restarting authentication: ", err)
-				}
-				continue
-			}
-			if classifyClientSessionError(err) == clientSessionErrorTerminal {
-				_ = closeObtainedSession(sessionState)
-				c.setTerminalError(err)
-				return
-			}
-			if c.options.Logger != nil {
-				c.options.Logger.DebugContext(ctx, "tunnel connection failed; retrying in ", backoff, ": ", err)
-			}
-			if !c.waitClientReconnectBackoff(ctx, backoff, reconnecting, &reconnectTimeoutRemaining) {
-				_ = closeObtainedSession(sessionState)
-				return
-			}
-			backoff = nextClientReconnectBackoff(backoff)
-			continue
-		}
-		if !c.setCurrentSession(ctx, session) {
-			_ = session.Close()
-			_ = closeObtainedSession(sessionState)
-			return
-		}
-		err = session.Start()
-		if err != nil {
-			closeErr := session.Close()
-			err = E.Append(err, closeErr, func(cause error) error {
-				return E.Cause(cause, "close failed openconnect session")
-			})
-			c.clearCurrentSession(session)
-			_, rekeyRequested := E.Cast[*sessionRekeyError](err)
-			if rekeyRequested {
-				pendingRekeyEvent = true
-				backoff = clientReconnectInitialBackoff
-				continue
-			}
-			sessionRejected := E.IsMulti(err, ErrSessionRejected)
-			retryableAuthentication := false
-			if !sessionRejected {
-				retryableAuthentication = c.handleRetryableAuthenticationError(err)
-			}
-			if sessionRejected || retryableAuthentication {
-				_ = closeObtainedSession(sessionState)
-				sessionState = nil
-				pendingRekeyEvent = false
-				if sessionRejected {
-					if c.options.Logger != nil {
-						c.options.Logger.DebugContext(ctx, "tunnel session start was rejected; retrying in ", backoff, ": ", err)
-					}
-					if !c.waitClientReconnectBackoff(ctx, backoff, reconnecting, &reconnectTimeoutRemaining) {
-						return
-					}
-					backoff = nextClientReconnectBackoff(backoff)
-				} else {
-					backoff = clientReconnectInitialBackoff
-					if c.options.Logger != nil {
-						c.options.Logger.DebugContext(ctx, "authentication was rejected while starting the tunnel; restarting authentication: ", err)
-					}
-				}
-				continue
-			}
-			if classifyClientSessionError(err) == clientSessionErrorTerminal {
-				_ = closeObtainedSession(sessionState)
-				c.setTerminalError(err)
-				return
-			}
-			if c.options.Logger != nil {
-				c.options.Logger.DebugContext(ctx, "tunnel start failed; retrying in ", backoff, ": ", err)
-			}
-			if !c.waitClientReconnectBackoff(ctx, backoff, reconnecting, &reconnectTimeoutRemaining) {
-				_ = closeObtainedSession(sessionState)
-				return
-			}
-			backoff = nextClientReconnectBackoff(backoff)
-			continue
-		}
-		reason := TunnelConfigurationEventInitial
-		if pendingRekeyEvent {
-			reason = TunnelConfigurationEventRekey
-			pendingRekeyEvent = false
-		} else if established {
-			reason = TunnelConfigurationEventReestablishment
-		}
-		established = true
-		reconnecting = false
-		reconnectTimeoutRemaining = 0
-		configuration := c.setTunnelConfiguration(session.TunnelConfiguration())
-		if !c.publishCurrentSession(ctx, session) {
-			_ = session.Close()
-			c.clearCurrentSession(session)
-			_ = closeObtainedSession(sessionState)
-			return
-		}
-		c.publishTunnelConfigurationEvent(reason, configuration)
-		if c.options.Logger != nil {
-			if reason == TunnelConfigurationEventInitial {
-				c.options.Logger.InfoContext(ctx, c.options.Flavor, " tunnel established using ", c.ActiveTransport())
-			} else {
-				c.options.Logger.InfoContext(ctx, c.options.Flavor, " tunnel re-established using ", c.ActiveTransport())
-			}
-		}
-		if c.isSuspended() {
-			session.Fail(ErrClientSuspended)
-		}
-		var sessionErr error
-		select {
-		case <-ctx.Done():
-		case doneErr, open := <-session.Done():
-			if open {
-				sessionErr = doneErr
-			}
-		}
-		closeErr := session.Close()
-		if closeErr != nil {
-			sessionErr = E.Append(sessionErr, closeErr, func(cause error) error {
-				return E.Cause(cause, "close openconnect session")
-			})
-		}
-		c.clearCurrentSession(session)
-		if ctx.Err() != nil || c.isClosed() {
-			_ = closeObtainedSession(sessionState)
-			return
-		}
-		if errors.Is(sessionErr, ErrClientSuspended) || c.isSuspended() {
-			backoff = clientReconnectInitialBackoff
-			continue
-		}
-		if E.IsMulti(sessionErr, ErrSessionRejected) {
-			_ = closeObtainedSession(sessionState)
-			sessionState = nil
-			pendingRekeyEvent = false
-			reconnecting = true
-			reconnectTimeoutRemaining = c.options.ReconnectTimeout
-			backoff = clientReconnectInitialBackoff
-			if c.options.Logger != nil {
-				c.options.Logger.DebugContext(ctx, "established tunnel session was rejected; retrying immediately: ", sessionErr)
-			}
-			continue
-		}
-		_, rekeyRequested := E.Cast[*sessionRekeyError](sessionErr)
-		if rekeyRequested {
-			pendingRekeyEvent = true
-			backoff = clientReconnectInitialBackoff
-			continue
-		}
-		if c.handleRetryableAuthenticationError(sessionErr) {
-			_ = closeObtainedSession(sessionState)
-			sessionState = nil
-			pendingRekeyEvent = false
-			backoff = clientReconnectInitialBackoff
-			if c.options.Logger != nil {
-				c.options.Logger.DebugContext(ctx, "authentication expired; restarting authentication: ", sessionErr)
-			}
-			continue
-		}
-		if classifyClientSessionError(sessionErr) == clientSessionErrorTerminal {
-			_ = closeObtainedSession(sessionState)
-			c.setTerminalError(sessionErr)
-			return
-		}
-		if sessionErr == nil {
-			sessionErr = E.New("tunnel ended without an error")
-		}
-		reconnecting = true
-		reconnectTimeoutRemaining = c.options.ReconnectTimeout
-		backoff = clientReconnectInitialBackoff
-		if c.options.Logger != nil {
-			c.options.Logger.DebugContext(ctx, "tunnel ended; retrying immediately: ", sessionErr)
-		}
-	}
+	c.finishSupervisor(c.maintainTunnel(ctx))
 }
 
-func (c *Client) obtainSession(ctx context.Context) (obtainedSession, error) {
-	c.resetTLSClientCertificate()
-	continuation := c.frontend.BeginAuthentication()
-	if continuation == nil {
-		return nil, E.Extend(ErrProtocolNotSupported, "flavor returned an empty authentication continuation")
-	}
-	var response *authenticationResponse
-	for {
-		session, request, err := continuation.Advance(ctx, response)
-		if err != nil {
-			closeErr := continuation.Close()
-			return nil, E.Append(err, closeErr, func(cause error) error {
-				return E.Cause(cause, "close failed openconnect authentication continuation")
-			})
+func (c *Client) maintainTunnel(ctx context.Context) error {
+	var state obtainedSession
+	defer func() { _ = closeObtainedSession(state) }()
+	var established, rekey, reconnecting bool
+	var remaining time.Duration
+	backoff := clientReconnectInitialBackoff
+	for c.waitResumed(ctx) {
+		var err error
+		var published bool
+		if state == nil {
+			c.network.resetTLSClientCertificate()
+			state, err = c.auth.obtainSession(ctx, c.frontend)
 		}
-		if session != nil {
-			if request != nil {
-				closeErr := continuation.Close()
-				contractErr := E.Extend(ErrProtocolNotSupported, "authentication continuation returned a session and a pending challenge together")
-				return nil, E.Append(contractErr, closeErr, func(cause error) error {
-					return E.Cause(cause, "close invalid openconnect authentication continuation")
-				})
+		if err == nil {
+			reason := TunnelConfigurationEventInitial
+			if rekey {
+				reason = TunnelConfigurationEventRekey
+			} else if established {
+				reason = TunnelConfigurationEventReestablishment
 			}
-			return session, nil
+			published, err = c.runTunnel(ctx, state, reason)
 		}
-		if request == nil {
-			closeErr := continuation.Close()
-			contractErr := E.Extend(ErrProtocolNotSupported, "authentication continuation returned neither a session nor a pending challenge")
-			return nil, E.Append(contractErr, closeErr, func(cause error) error {
-				return E.Cause(cause, "close invalid openconnect authentication continuation")
-			})
+		if ctx.Err() != nil {
+			return nil
 		}
-		challengeResponse, challengeErr := c.awaitAuthChallenge(ctx, *request, continuation)
-		if challengeErr != nil {
-			closeErr := continuation.Close()
-			return nil, E.Append(challengeErr, closeErr, func(cause error) error {
-				return E.Cause(cause, "close openconnect authentication continuation")
-			})
+		if published {
+			established = true
+			rekey = false
+			reconnecting = false
+			backoff = clientReconnectInitialBackoff
+			if errors.Is(err, ErrClientSuspended) || c.isSuspended() {
+				continue
+			}
 		}
-		response = &challengeResponse
+		if state != nil && errors.Is(err, ErrSessionRejected) {
+			_ = state.Close()
+			state = nil
+			rekey = false
+		} else if _, requested := E.Cast[*sessionRekeyError](err); state != nil && requested {
+			rekey = true
+			backoff = clientReconnectInitialBackoff
+			continue
+		} else if c.auth.handleRetry(err) && state != nil {
+			_ = state.Close()
+			state = nil
+			rekey = false
+			backoff = clientReconnectInitialBackoff
+			continue
+		} else if classifyClientSessionError(err) == clientSessionErrorTerminal {
+			return err
+		}
+		if published {
+			reconnecting = true
+			remaining = c.reconnectTimeout
+			if c.logger != nil {
+				c.logger.DebugContext(ctx, "tunnel ended, retrying immediately: ", err)
+			}
+			continue
+		}
+		wait := backoff
+		if reconnecting {
+			if remaining <= 0 {
+				return ErrReconnectTimeout
+			}
+			wait = min(wait, remaining)
+			remaining -= wait
+		}
+		if c.logger != nil {
+			c.logger.DebugContext(ctx, "session setup failed, retrying in ", wait, ": ", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wait):
+		}
+		backoff = nextClientReconnectBackoff(backoff)
+	}
+	return nil
+}
+
+func (c *Client) runTunnel(ctx context.Context, state obtainedSession, reason TunnelConfigurationEventReason) (published bool, err error) {
+	output := &sessionOutput{publisher: c.tunnel, incoming: make(chan *buf.Buffer, c.queueLength)}
+	session, err := c.frontend.ConnectTunnel(ctx, state, output)
+	if err != nil {
+		return false, err
+	}
+	c.lifecycleAccess.Lock()
+	if c.closed || c.terminalError != nil || ctx.Err() != nil {
+		c.lifecycleAccess.Unlock()
+		_ = session.Close()
+		return false, ErrClientClosed
+	}
+	c.currentSession = session
+	c.tunnel.access.Lock()
+	c.tunnel.active = output
+	c.tunnel.access.Unlock()
+	c.lifecycleAccess.Unlock()
+	defer func() {
+		closeErr := session.Close()
+		err = E.Append(err, closeErr, func(cause error) error {
+			return E.Cause(cause, "close openconnect session")
+		})
+		output.stop()
+		c.lifecycleAccess.Lock()
+		c.currentSession = nil
+		c.output = nil
+		c.signalStateChangedLocked()
+		c.lifecycleAccess.Unlock()
+		output.drain()
+	}()
+	if err = session.Start(); err != nil {
+		return false, err
+	}
+	configuration := session.TunnelConfiguration()
+	c.lifecycleAccess.Lock()
+	published = !c.closed && c.terminalError == nil && ctx.Err() == nil && output.publish(reason, configuration)
+	if published {
+		c.output = output
+		c.signalStateChangedLocked()
+	}
+	suspended := c.resumed != nil
+	c.lifecycleAccess.Unlock()
+	if published && c.logger != nil {
+		if reason == TunnelConfigurationEventInitial {
+			c.logger.InfoContext(ctx, c.flavor, " tunnel established using ", c.ActiveTransport())
+		} else {
+			c.logger.InfoContext(ctx, c.flavor, " tunnel re-established using ", c.ActiveTransport())
+		}
+	}
+	if suspended {
+		session.Fail(ErrClientSuspended)
+	}
+	select {
+	case <-ctx.Done():
+		return published, ctx.Err()
+	case err = <-session.Done():
+		return published, err
 	}
 }
 
@@ -372,161 +225,62 @@ func closeObtainedSession(session obtainedSession) error {
 	return session.Close()
 }
 
-func (c *Client) handleRetryableAuthenticationError(err error) bool {
-	authenticationError, loaded := E.Cast[*retryableAuthenticationError](err)
-	if loaded {
-		c.clearStableCredentials(authenticationError.cacheKeys...)
-	}
-	return loaded
-}
-
-func (c *Client) waitClientReconnectBackoff(
-	ctx context.Context,
-	backoff time.Duration,
-	reconnecting bool,
-	reconnectTimeoutRemaining *time.Duration,
-) bool {
-	wait := backoff
-	if reconnecting {
-		if *reconnectTimeoutRemaining <= 0 {
-			c.setTerminalError(ErrReconnectTimeout)
-			return false
-		}
-		if *reconnectTimeoutRemaining < wait {
-			wait = *reconnectTimeoutRemaining
-		}
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		if reconnecting {
-			*reconnectTimeoutRemaining -= wait
-		}
-		return true
-	}
-}
-
 func nextClientReconnectBackoff(backoff time.Duration) time.Duration {
-	next := backoff * 2
-	if next > clientReconnectMaximumBackoff {
-		return clientReconnectMaximumBackoff
-	}
-	return next
-}
-
-func (c *Client) setCurrentSession(ctx context.Context, session clientSession) bool {
-	c.lifecycleAccess.Lock()
-	defer c.lifecycleAccess.Unlock()
-	if c.closed || ctx.Err() != nil {
-		return false
-	}
-	c.currentSession = session
-	c.publishedSession = nil
-	c.activeTransportSession = session
-	c.setActiveTransportWithLifecycleLocked("")
-	c.signalStateChangedLocked()
-	return true
-}
-
-func (c *Client) publishCurrentSession(ctx context.Context, session clientSession) bool {
-	c.lifecycleAccess.Lock()
-	defer c.lifecycleAccess.Unlock()
-	if c.closed || c.terminalError != nil || ctx.Err() != nil || c.currentSession != session || !session.Ready() {
-		return false
-	}
-	c.publishedSession = session
-	c.signalStateChangedLocked()
-	return true
-}
-
-func (c *Client) clearCurrentSession(session clientSession) {
-	c.lifecycleAccess.Lock()
-	if c.currentSession == session {
-		c.currentSession = nil
-		c.publishedSession = nil
-		c.activeTransportSession = nil
-		c.setActiveTransportWithLifecycleLocked("")
-	}
-	c.signalStateChangedLocked()
-	c.lifecycleAccess.Unlock()
+	return min(2*backoff, clientReconnectMaximumBackoff)
 }
 
 func (c *Client) readySession() clientSession {
 	c.lifecycleAccess.Lock()
 	defer c.lifecycleAccess.Unlock()
-	if c.closed || c.terminalError != nil || c.currentSession == nil || c.publishedSession != c.currentSession || !c.currentSession.Ready() {
+	if c.closed || c.terminalError != nil || c.output == nil || !c.currentSession.Ready() {
 		return nil
 	}
 	return c.currentSession
 }
 
-func (c *Client) setTerminalError(err error) {
-	if err == nil {
-		err = E.New("session terminated")
-	}
+func (c *Client) finishSupervisor(err error) {
 	c.lifecycleAccess.Lock()
-	if c.closed {
+	if c.closed || c.terminalError != nil {
 		c.lifecycleAccess.Unlock()
 		return
 	}
-	if c.terminalError == nil {
-		c.terminalError = err
-		c.activeTransportSession = nil
-		c.setActiveTransportWithLifecycleLocked("")
-		c.signalStateChangedLocked()
-	}
-	cancelSupervisor := c.supervisorCancel
+	c.closed = err == nil
+	c.terminalError = err
+	c.tunnel.close()
+	c.signalStateChangedLocked()
+	session := c.currentSession
+	c.supervisorCancel()
 	c.lifecycleAccess.Unlock()
-	if cancelSupervisor != nil {
-		cancelSupervisor()
+	c.outgoing.stop()
+	if session != nil {
+		session.Fail(err)
 	}
-}
-
-func (c *Client) isClosed() bool {
-	c.lifecycleAccess.Lock()
-	defer c.lifecycleAccess.Unlock()
-	return c.closed
 }
 
 func (c *Client) isSuspended() bool {
 	c.lifecycleAccess.Lock()
 	defer c.lifecycleAccess.Unlock()
-	return c.suspended.Load()
+	return c.resumed != nil
 }
 
 func (c *Client) waitResumed(ctx context.Context) bool {
-	c.lifecycleAccess.Lock()
-	if !c.suspended.Load() {
+	for ctx.Err() == nil {
+		c.lifecycleAccess.Lock()
+		resumed := c.resumed
 		c.lifecycleAccess.Unlock()
-		return true
+		if resumed == nil {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-resumed:
+		}
 	}
-	resumed := c.resumed
-	c.lifecycleAccess.Unlock()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-resumed:
-		return true
-	}
+	return false
 }
 
 func (c *Client) signalStateChangedLocked() {
 	close(c.stateChanged)
 	c.stateChanged = make(chan struct{})
-}
-
-func (c *Client) closeSupervisorState() {
-	c.lifecycleAccess.Lock()
-	if !c.closed && c.terminalError == nil {
-		c.closed = true
-	}
-	c.currentSession = nil
-	c.publishedSession = nil
-	c.activeTransportSession = nil
-	c.setActiveTransportWithLifecycleLocked("")
-	c.signalStateChangedLocked()
-	c.lifecycleAccess.Unlock()
 }

@@ -119,10 +119,3 @@ func nextAuthenticationChallenge(value string, position int) int {
 	}
 	return position
 }
-
-func (c *Client) wrapHTTPTransport(transport http.RoundTripper) http.RoundTripper {
-	if c.options.Token == nil || c.options.Token.Mode != TokenModeOIDC {
-		return transport
-	}
-	return &oidcBearerRoundTripper{base: transport, token: c.options.Token.Secret}
-}

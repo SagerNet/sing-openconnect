@@ -38,12 +38,24 @@ const (
 	anyConnectAuthenticationComplete
 )
 
+type anyConnectProfile struct {
+	*clientProfile
+	version             string
+	mobile              *MobileOptions
+	csd                 *CSDOptions
+	dtlsCipherSuites    string
+	dtls12CipherSuites  string
+	compressionDisabled bool
+	compressionMode     string
+	xmlPostDisabled     bool
+}
+
 type anyConnectFrontend struct {
-	client               *Client
-	authenticationClient *http.Client
+	profile *anyConnectProfile
 }
 
 type anyConnectAuthentication struct {
+	httpClient                     *http.Client
 	access                         sync.Mutex
 	frontend                       *anyConnectFrontend
 	initializationErr              error
@@ -62,7 +74,7 @@ type anyConnectAuthentication struct {
 	clientCertificateFailureReason string
 	primaryPasswordSubmitted       bool
 	emptyForms                     int
-	tokenGenerator                 *softwareTokenGenerator
+	attempt                        *authenticationAttempt
 	closed                         bool
 	advancing                      bool
 }
@@ -75,38 +87,10 @@ type anyConnectHTTPResponse struct {
 	PeerCertificate      *x509.Certificate
 }
 
-func init() {
-	registerFlavorFrontend(FlavorAnyConnect, func(client *Client) (flavorFrontend, error) {
-		return newAnyConnectFrontend(client)
-	})
-}
-
-func newAnyConnectFrontend(client *Client) (*anyConnectFrontend, error) {
-	if client.options.ReportedOS == "" {
-		client.options.ReportedOS = defaultReportedOS()
-	}
-	switch client.options.ReportedOS {
-	case "linux", "linux-64", "win", "mac-intel", "android", "apple-ios":
-	default:
-		return nil, E.New("unsupported AnyConnect reported OS: ", client.options.ReportedOS)
-	}
-	authenticationClient := &http.Client{
-		Transport: client.wrapHTTPTransport(client.httpTransport),
-		Jar:       client.httpClient.Jar,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	return &anyConnectFrontend{
-		client:               client,
-		authenticationClient: authenticationClient,
-	}, nil
-}
-
-func (f *anyConnectFrontend) BeginAuthentication() authContinuation {
-	f.client.httpTransport.CloseIdleConnections()
-	serverURL := *f.client.serverURL
-	directCookie := f.client.takeDirectCookie()
+func (f *anyConnectFrontend) BeginAuthentication(attempt *authenticationAttempt) authContinuation {
+	f.profile.network.httpTransport.CloseIdleConnections()
+	serverURL := *f.profile.serverURL
+	directCookie := attempt.cookie
 	if directCookie != "" {
 		_, values, directErr := newDirectCookieJar(&serverURL, directCookie, "webvpn")
 		webVPNCookie := values["webvpn"]
@@ -122,28 +106,27 @@ func (f *anyConnectFrontend) BeginAuthentication() authContinuation {
 		}
 	}
 	authenticationJar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
-	if err == nil {
-		f.authenticationClient.Jar = authenticationJar
-	} else {
+	if err != nil {
 		err = E.Cause(err, "create AnyConnect authentication cookie jar")
 	}
 	authentication := &anyConnectAuthentication{
+		httpClient:        f.profile.network.newHTTPClient(f.profile.network.httpTransport, authenticationJar),
 		frontend:          f,
 		initializationErr: err,
 		stage:             anyConnectAuthenticationInitialXML,
 		xmlPost:           true,
 		currentURL:        &serverURL,
-		tokenGenerator:    newSoftwareTokenGenerator(f.client.options.Token),
+		attempt:           attempt,
 	}
-	authentication.selectedGroup = authentication.stableCredential(authCacheAuthGroup)
-	if f.client.options.XMLPostDisabled {
+	authentication.selectedGroup = attempt.group()
+	if f.profile.xmlPostDisabled {
 		authentication.stage = anyConnectAuthenticationInitialLegacy
 		authentication.xmlPost = false
 	}
 	return authentication
 }
 
-func (f *anyConnectFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession) (clientSession, error) {
+func (f *anyConnectFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession, output *sessionOutput) (clientSession, error) {
 	session, loaded := obtained.(*anyConnectSessionState)
 	if !loaded || session == nil {
 		return nil, E.Extend(ErrProtocolNotSupported, "invalid AnyConnect obtained session")
@@ -154,15 +137,11 @@ func (f *anyConnectFrontend) ConnectTunnel(ctx context.Context, obtained obtaine
 	if cookie == "" {
 		return nil, ErrSessionRejected
 	}
-	transport, err := connectCSTP(ctx, f.client, session)
+	transport, err := connectCSTP(ctx, f.profile, session)
 	if err != nil {
 		return nil, err
 	}
-	return newAnyConnectCSTPSession(ctx, f.client, session, transport)
-}
-
-func (a *anyConnectAuthentication) Done() <-chan error {
-	return nil
+	return newAnyConnectCSTPSession(ctx, f.profile.logger, output, session, transport)
 }
 
 func (a *anyConnectAuthentication) Close() error {
@@ -246,7 +225,7 @@ func (a *anyConnectAuthentication) Advance(
 func (a *anyConnectAuthentication) advanceInitialXML(ctx context.Context) (obtainedSession, *authenticationRequest, error) {
 	a.clearWebVPNCookie()
 	a.primaryPasswordSubmitted = false
-	body, err := buildAnyConnectInitialXML(a.frontend.client, a.currentURL, a.selectedGroup, false)
+	body, err := buildAnyConnectInitialXML(a.frontend.profile, a.currentURL, a.selectedGroup, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -265,7 +244,7 @@ func (a *anyConnectAuthentication) advanceInitialXML(ctx context.Context) (obtai
 		a.resetForLegacyAuthentication()
 		return a.advanceInitialLegacy(ctx)
 	}
-	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, reportedAnyConnectOS(a.frontend.client))
+	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, a.frontend.profile.reportedOS)
 	if err != nil {
 		a.resetForLegacyAuthentication()
 		return a.advanceInitialLegacy(ctx)
@@ -285,7 +264,7 @@ func (a *anyConnectAuthentication) advanceInitialLegacy(ctx context.Context) (ob
 		}
 		return nil, nil, anyConnectHTTPStatusError(httpResponse.StatusCode, "legacy AnyConnect authentication returned HTTP ")
 	}
-	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, reportedAnyConnectOS(a.frontend.client))
+	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, a.frontend.profile.reportedOS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -389,7 +368,7 @@ func (a *anyConnectAuthentication) submitAuthenticationForm(ctx context.Context)
 	var err error
 	contentType := "application/x-www-form-urlencoded"
 	if a.stageUsesXMLPost() {
-		body, err = buildAnyConnectAuthenticationReplyXML(a.frontend.client, a.currentForm, a.opaque, a.hostScan.Token)
+		body, err = buildAnyConnectAuthenticationReplyXML(a.frontend.profile, a.currentForm, a.opaque, a.hostScan.Token)
 		contentType = "application/xml; charset=utf-8"
 	} else {
 		body, err = buildAnyConnectLegacyFormBody(a.currentForm)
@@ -411,7 +390,7 @@ func (a *anyConnectAuthentication) submitAuthenticationForm(ctx context.Context)
 		}
 		return nil, nil, anyConnectHTTPStatusError(httpResponse.StatusCode, "authentication form returned HTTP ")
 	}
-	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, reportedAnyConnectOS(a.frontend.client))
+	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, a.frontend.profile.reportedOS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -432,10 +411,10 @@ func (a *anyConnectAuthentication) processAuthenticationForm(
 	}
 	// Upstream cstp_obtain_cookie retries CERT1 on a fresh TLS connection, then answers another request with client-cert-fail before considering legacy fallback.
 	if form.ClientCertificateRequested && !form.ClientCertificateAuthenticated {
-		configuredCertificate := a.frontend.client.configuredTLSClientCertificate()
+		configuredCertificate := a.frontend.profile.network.clientCertificateSet
 		if configuredCertificate && !a.clientCertificateRetried {
 			a.clientCertificateRetried = true
-			a.frontend.client.httpTransport.CloseIdleConnections()
+			a.frontend.profile.network.httpTransport.CloseIdleConnections()
 			a.stage = anyConnectAuthenticationInitialXML
 			return a.advanceInitialXML(ctx)
 		}
@@ -504,21 +483,21 @@ func (a *anyConnectAuthentication) processAuthenticationForm(
 				successorPassword.StableCredential = false
 			}
 			if !ocservOATHRound {
-				a.frontend.client.clearStableCredentials(authCachePassword)
+				a.attempt.rejectPassword()
 			}
 		}
 	}
-	if a.tokenGenerator != nil {
+	if a.attempt.token != nil {
 		configureAnyConnectTokenField(
 			&a.currentForm,
-			a.frontend.client.options.Token.Mode,
-			a.tokenGenerator.CanGenerate(form.Message),
+			a.attempt.tokenMode,
+			a.attempt.token.CanGenerate(form.Message),
 			ocservOATHRound,
 		)
 	}
 	groupField := findAnyConnectAuthGroup(&a.currentForm)
 	if groupField != nil {
-		stableGroup := a.stableCredential(authCacheAuthGroup)
+		stableGroup := a.attempt.group()
 		if stableGroup != "" {
 			choice, found := findAnyConnectChoice(groupField, stableGroup)
 			if found {
@@ -533,11 +512,11 @@ func (a *anyConnectAuthentication) processAuthenticationForm(
 }
 
 func (a *anyConnectAuthentication) advanceClientCertificateFailure(ctx context.Context) (obtainedSession, *authenticationRequest, error) {
-	body, err := buildAnyConnectInitialXML(a.frontend.client, a.currentURL, a.selectedGroup, true)
+	body, err := buildAnyConnectInitialXML(a.frontend.profile, a.currentURL, a.selectedGroup, true)
 	if err != nil {
 		return nil, nil, err
 	}
-	a.frontend.client.httpTransport.CloseIdleConnections()
+	a.frontend.profile.network.httpTransport.CloseIdleConnections()
 	httpResponse, err := a.doAuthenticationRequest(ctx, http.MethodPost, a.currentURL, "application/xml; charset=utf-8", body, true)
 	if err != nil {
 		if E.IsMulti(err, errAnyConnectXMLPostFallback) {
@@ -553,7 +532,7 @@ func (a *anyConnectAuthentication) advanceClientCertificateFailure(ctx context.C
 		a.resetForLegacyAuthentication()
 		return a.advanceInitialLegacy(ctx)
 	}
-	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, reportedAnyConnectOS(a.frontend.client))
+	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, a.frontend.profile.reportedOS)
 	if err != nil {
 		a.resetForLegacyAuthentication()
 		return a.advanceInitialLegacy(ctx)
@@ -580,7 +559,7 @@ func (a *anyConnectAuthentication) yieldAuthenticationRequest() (obtainedSession
 		return nil, nil, err
 	}
 	if a.currentForm.SSO.Requested {
-		if a.frontend.client.options.ExternalAuthDisabled {
+		if a.frontend.profile.externalAuthDisabled {
 			return nil, nil, markTerminal(E.Extend(ErrProtocolNotSupported, "gateway requested disabled external authentication"))
 		}
 		if len(request.Fields) == 0 {
@@ -644,7 +623,7 @@ func (a *anyConnectAuthentication) buildAuthenticationRequest() (*authentication
 		case anyConnectFormFieldHidden:
 			requestField.Kind = authFormFieldHidden
 		case anyConnectFormFieldToken:
-			if a.frontend.client.options.Token == nil {
+			if a.attempt.tokenMode == "" {
 				return nil, markTerminal(E.New("gateway requested an automatic token, but no TokenOptions were configured"))
 			}
 			requestField.Kind = authFormFieldToken
@@ -667,7 +646,7 @@ func (a *anyConnectAuthentication) buildAuthenticationRequest() (*authentication
 }
 
 func (a *anyConnectAuthentication) generateSoftwareToken(ctx context.Context, message string) (string, error) {
-	token, err := a.tokenGenerator.Generate(ctx, message)
+	token, err := a.attempt.token.Generate(ctx, message)
 	if err != nil {
 		return "", markTerminal(E.Cause(err, "generate AnyConnect software token"))
 	}
@@ -718,7 +697,7 @@ func (a *anyConnectAuthentication) buildSSOBrowserRequest() (*authenticationRequ
 		if field.Ignore || field.Kind != anyConnectFormFieldToken {
 			continue
 		}
-		if a.frontend.client.options.Token == nil {
+		if a.attempt.tokenMode == "" {
 			return nil, markTerminal(E.New("SSO companion token requires TokenOptions"))
 		}
 		tokenMessage := a.currentForm.Message
@@ -818,7 +797,7 @@ func (a *anyConnectAuthentication) doAuthenticationRequest(
 		if a.stageUsesXMLPost() {
 			request.Header.Set("X-Aggregate-Auth", "1")
 		}
-		request.Header.Set("User-Agent", anyConnectUserAgent(a.frontend.client))
+		request.Header.Set("User-Agent", a.frontend.profile.anyConnectUserAgent())
 		if currentContentType != "" {
 			request.Header.Set("Content-Type", currentContentType)
 			paddingLength := 64*(1+len(currentBody)/64) - len(currentBody)
@@ -828,7 +807,7 @@ func (a *anyConnectAuthentication) doAuthenticationRequest(
 		var peerCertificate *x509.Certificate
 		trace := &httptrace.ClientTrace{
 			GotConn: func(info httptrace.GotConnInfo) {
-				authenticatedAddress = a.frontend.client.connectionPeerAddress(info.Conn)
+				authenticatedAddress = a.frontend.profile.network.connectionPeerAddress(info.Conn)
 				tlsConnection, isTLS := info.Conn.(*tls.Conn)
 				if isTLS {
 					connectionState := tlsConnection.ConnectionState()
@@ -839,7 +818,7 @@ func (a *anyConnectAuthentication) doAuthenticationRequest(
 			},
 		}
 		request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
-		response, err := a.frontend.authenticationClient.Do(request)
+		response, err := a.httpClient.Do(request)
 		if err != nil {
 			return anyConnectHTTPResponse{}, E.Cause(err, "send AnyConnect authentication request")
 		}
@@ -877,8 +856,8 @@ func (a *anyConnectAuthentication) doAuthenticationRequest(
 			if jarErr != nil {
 				return anyConnectHTTPResponse{}, markTerminal(E.Cause(jarErr, "reset AnyConnect cookies after a cross-host redirect"))
 			}
-			a.frontend.authenticationClient.Jar = authenticationJar
-			a.frontend.client.httpTransport.CloseIdleConnections()
+			a.httpClient.Jar = authenticationJar
+			a.frontend.profile.network.httpTransport.CloseIdleConnections()
 		}
 		currentURL = location
 	}
@@ -901,7 +880,7 @@ func (a *anyConnectAuthentication) processAutomaticAuthenticationReply(
 	if httpResponse.StatusCode != http.StatusOK {
 		return nil, nil, anyConnectHTTPStatusError(httpResponse.StatusCode, "automatic authentication reply returned HTTP ")
 	}
-	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, reportedAnyConnectOS(a.frontend.client))
+	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, a.frontend.profile.reportedOS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -910,7 +889,7 @@ func (a *anyConnectAuthentication) processAutomaticAuthenticationReply(
 }
 
 func (a *anyConnectAuthentication) refreshAfterHostScan(ctx context.Context) (obtainedSession, *authenticationRequest, error) {
-	body, err := buildAnyConnectInitialXML(a.frontend.client, a.currentURL, a.selectedGroup, false)
+	body, err := buildAnyConnectInitialXML(a.frontend.profile, a.currentURL, a.selectedGroup, false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -929,7 +908,7 @@ func (a *anyConnectAuthentication) refreshAfterHostScan(ctx context.Context) (ob
 	if httpResponse.StatusCode != http.StatusOK {
 		return nil, nil, anyConnectHTTPStatusError(httpResponse.StatusCode, "post-hostscan refresh returned HTTP ")
 	}
-	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, reportedAnyConnectOS(a.frontend.client))
+	form, err := parseAnyConnectAuthenticationXML(httpResponse.Body, a.frontend.profile.reportedOS)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -971,9 +950,8 @@ func (a *anyConnectAuthentication) applyAuthenticationFormAction(form *anyConnec
 		if jarErr != nil {
 			return markTerminal(E.Cause(jarErr, "reset AnyConnect cookies for a cross-host form action"))
 		}
-		a.frontend.authenticationClient.Jar = authenticationJar
-		a.frontend.client.httpClient.Jar = authenticationJar
-		a.frontend.client.httpTransport.CloseIdleConnections()
+		a.httpClient.Jar = authenticationJar
+		a.frontend.profile.network.httpTransport.CloseIdleConnections()
 		a.authenticatedAddress = netip.Addr{}
 		a.peerCertificate = nil
 	}
@@ -1004,13 +982,6 @@ func (a *anyConnectAuthentication) recordHTTPResponse(response anyConnectHTTPRes
 	}
 }
 
-func (a *anyConnectAuthentication) stableCredential(key string) string {
-	a.frontend.client.authChallengeAccess.Lock()
-	value := a.frontend.client.stableCredentials[key]
-	a.frontend.client.authChallengeAccess.Unlock()
-	return value
-}
-
 func (a *anyConnectAuthentication) rejectedCredentialCacheKeys() []string {
 	for i := range a.currentForm.Fields {
 		field := &a.currentForm.Fields[i]
@@ -1022,7 +993,7 @@ func (a *anyConnectAuthentication) rejectedCredentialCacheKeys() []string {
 }
 
 func (a *anyConnectAuthentication) clearWebVPNCookie() {
-	a.frontend.authenticationClient.Jar.SetCookies(a.currentURL, []*http.Cookie{{
+	a.httpClient.Jar.SetCookies(a.currentURL, []*http.Cookie{{
 		Name:     "webvpn",
 		Value:    "",
 		Path:     "/",
@@ -1034,7 +1005,7 @@ func (a *anyConnectAuthentication) clearWebVPNCookie() {
 }
 
 func (a *anyConnectAuthentication) setWebVPNCookie(value string) {
-	a.frontend.authenticationClient.Jar.SetCookies(a.currentURL, []*http.Cookie{{
+	a.httpClient.Jar.SetCookies(a.currentURL, []*http.Cookie{{
 		Name:     "webvpn",
 		Value:    value,
 		Path:     "/",
@@ -1044,7 +1015,7 @@ func (a *anyConnectAuthentication) setWebVPNCookie(value string) {
 }
 
 func (a *anyConnectAuthentication) webVPNCookie() string {
-	for _, cookie := range a.frontend.authenticationClient.Jar.Cookies(a.currentURL) {
+	for _, cookie := range a.httpClient.Jar.Cookies(a.currentURL) {
 		if cookie.Name == "webvpn" && cookie.Value != "" {
 			return cookie.Value
 		}
@@ -1053,7 +1024,7 @@ func (a *anyConnectAuthentication) webVPNCookie() string {
 }
 
 func (a *anyConnectAuthentication) resetForLegacyAuthentication() {
-	serverURL := *a.frontend.client.serverURL
+	serverURL := *a.frontend.profile.serverURL
 	a.currentURL = &serverURL
 	a.stage = anyConnectAuthenticationInitialLegacy
 	a.xmlPost = false
@@ -1066,7 +1037,7 @@ func (a *anyConnectAuthentication) resetForLegacyAuthentication() {
 	a.clientCertificateFailureCount = 0
 	a.clientCertificateFailureReason = ""
 	a.primaryPasswordSubmitted = false
-	a.frontend.client.httpTransport.CloseIdleConnections()
+	a.frontend.profile.network.httpTransport.CloseIdleConnections()
 }
 
 func (a *anyConnectAuthentication) stageUsesXMLPost() bool {
@@ -1077,11 +1048,11 @@ func (a *anyConnectAuthentication) handleMultipleCertificateRequest(
 	ctx context.Context,
 	form anyConnectForm,
 ) (obtainedSession, *authenticationRequest, error) {
-	if a.frontend.client.mcaIdentity == nil {
+	if a.frontend.profile.network.mcaIdentity == nil {
 		return nil, nil, E.Errors(ErrAuthenticationFailed, E.New("gateway requested multiple-certificate authentication, but no MCA identity was configured"))
 	}
 	form.Opaque = a.opaque
-	body, err := buildAnyConnectMCAResponse(a.frontend.client, a.frontend.client.mcaIdentity, form)
+	body, err := buildAnyConnectMCAResponse(a.frontend.profile, a.frontend.profile.network.mcaIdentity, form)
 	if err != nil {
 		return nil, nil, markTerminal(err)
 	}
@@ -1167,16 +1138,9 @@ func mergeAnyConnectHostScan(destination *anyConnectHostScan, source anyConnectH
 	}
 }
 
-func reportedAnyConnectOS(client *Client) string {
-	if client.options.ReportedOS != "" {
-		return client.options.ReportedOS
-	}
-	return defaultReportedOS()
-}
-
-func anyConnectUserAgent(client *Client) string {
-	if client.options.UserAgent != "" {
-		return client.options.UserAgent
+func (profile *clientProfile) anyConnectUserAgent() string {
+	if profile.userAgent != "" {
+		return profile.userAgent
 	}
 	return "AnyConnect-compatible OpenConnect VPN Agent " + defaultClientVersion
 }
@@ -1210,7 +1174,7 @@ func cloneAnyConnectURL(value *url.URL) *url.URL {
 
 // Upstream xmlpost_initial_req emits config-auth init with version, device-id, capabilities, group-access, optional client-cert-fail, and group-select.
 func buildAnyConnectInitialXML(
-	client *Client,
+	profile *anyConnectProfile,
 	serverURL *url.URL,
 	authGroup string,
 	clientCertificateFailure bool,
@@ -1230,11 +1194,11 @@ func buildAnyConnectInitialXML(
 	if err != nil {
 		return nil, E.Cause(err, "encode AnyConnect XMLPOST root")
 	}
-	err = encodeAnyConnectVersionAndDevice(encoder, client)
+	err = encodeAnyConnectVersionAndDevice(encoder, profile)
 	if err != nil {
 		return nil, err
 	}
-	err = encodeAnyConnectCapabilities(encoder, client)
+	err = encodeAnyConnectCapabilities(encoder, profile)
 	if err != nil {
 		return nil, err
 	}
@@ -1271,7 +1235,7 @@ func buildAnyConnectInitialXML(
 
 // Upstream xmlpost_append_form_opts echoes opaque, places normal fields under auth, moves group_list to group-select, renames answer/whichpin/new_password, and omits verification fields.
 func buildAnyConnectAuthenticationReplyXML(
-	client *Client,
+	profile *anyConnectProfile,
 	form anyConnectForm,
 	opaque *anyConnectOpaque,
 	hostScanToken string,
@@ -1291,11 +1255,11 @@ func buildAnyConnectAuthenticationReplyXML(
 	if err != nil {
 		return nil, E.Cause(err, "encode AnyConnect auth-reply root")
 	}
-	err = encodeAnyConnectVersionAndDevice(encoder, client)
+	err = encodeAnyConnectVersionAndDevice(encoder, profile)
 	if err != nil {
 		return nil, err
 	}
-	err = encodeAnyConnectCapabilities(encoder, client)
+	err = encodeAnyConnectCapabilities(encoder, profile)
 	if err != nil {
 		return nil, err
 	}
@@ -1386,35 +1350,35 @@ func appendAnyConnectURLEncoded(content *strings.Builder, value string) {
 	}
 }
 
-func encodeAnyConnectVersionAndDevice(encoder *xml.Encoder, client *Client) error {
-	err := encodeAnyConnectTextElement(encoder, "version", client.options.Version, []xml.Attr{{Name: xml.Name{Local: "who"}, Value: "vpn"}})
+func encodeAnyConnectVersionAndDevice(encoder *xml.Encoder, profile *anyConnectProfile) error {
+	err := encodeAnyConnectTextElement(encoder, "version", profile.version, []xml.Attr{{Name: xml.Name{Local: "who"}, Value: "vpn"}})
 	if err != nil {
 		return err
 	}
 	var attributes []xml.Attr
-	if client.options.Mobile != nil {
+	if profile.mobile != nil {
 		attributes = []xml.Attr{
-			{Name: xml.Name{Local: "platform-version"}, Value: client.options.Mobile.PlatformVersion},
-			{Name: xml.Name{Local: "device-type"}, Value: client.options.Mobile.DeviceType},
-			{Name: xml.Name{Local: "unique-id"}, Value: client.options.Mobile.DeviceUniqueID},
+			{Name: xml.Name{Local: "platform-version"}, Value: profile.mobile.PlatformVersion},
+			{Name: xml.Name{Local: "device-type"}, Value: profile.mobile.DeviceType},
+			{Name: xml.Name{Local: "unique-id"}, Value: profile.mobile.DeviceUniqueID},
 		}
 	}
-	return encodeAnyConnectTextElement(encoder, "device-id", reportedAnyConnectOS(client), attributes)
+	return encodeAnyConnectTextElement(encoder, "device-id", profile.reportedOS, attributes)
 }
 
-func encodeAnyConnectCapabilities(encoder *xml.Encoder, client *Client) error {
+func encodeAnyConnectCapabilities(encoder *xml.Encoder, profile *anyConnectProfile) error {
 	capabilities := xml.StartElement{Name: xml.Name{Local: "capabilities"}}
 	err := encoder.EncodeToken(capabilities)
 	if err != nil {
 		return E.Cause(err, "encode AnyConnect authentication capabilities")
 	}
-	if !client.options.ExternalAuthDisabled {
+	if !profile.externalAuthDisabled {
 		err = encodeAnyConnectTextElement(encoder, "auth-method", "single-sign-on-v2", nil)
 		if err != nil {
 			return err
 		}
 	}
-	if client.mcaIdentity != nil {
+	if profile.network.mcaIdentity != nil {
 		err = encodeAnyConnectTextElement(encoder, "auth-method", "multiple-cert", nil)
 		if err != nil {
 			return err

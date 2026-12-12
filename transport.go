@@ -1,5 +1,13 @@
 package openconnect
 
+import (
+	"context"
+	"sync"
+
+	"github.com/sagernet/sing/common/buf"
+	E "github.com/sagernet/sing/common/exceptions"
+)
+
 const (
 	TransportCSTP = "cstp"
 	TransportGPST = "gpst"
@@ -10,41 +18,177 @@ const (
 	TransportESP  = "esp"
 )
 
+type tunnelPublisher struct {
+	access           sync.Mutex
+	active           *sessionOutput
+	transport        string
+	transportUpdated chan struct{}
+	configuration    TunnelConfiguration
+	ipv6Disabled     bool
+	onConfiguration  func(TunnelConfigurationEvent) error
+	wake             *sync.Cond
+	events           []TunnelConfigurationEvent
+	closed           bool
+}
+
+type sessionOutput struct {
+	publisher *tunnelPublisher
+	incoming  chan *buf.Buffer
+	published bool
+	pending   *TunnelConfiguration
+}
+
+func newTunnelPublisher(options ClientOptions) *tunnelPublisher {
+	p := &tunnelPublisher{
+		transportUpdated: make(chan struct{}),
+		ipv6Disabled:     options.IPv6Disabled,
+		onConfiguration:  options.OnTunnelConfiguration,
+	}
+	p.wake = sync.NewCond(&p.access)
+	return p
+}
+
 func (c *Client) ActiveTransport() string {
-	c.activeTransportAccess.Lock()
-	defer c.activeTransportAccess.Unlock()
-	return c.activeTransport
+	c.tunnel.access.Lock()
+	defer c.tunnel.access.Unlock()
+	return c.tunnel.transport
 }
 
 func (c *Client) ActiveTransportUpdated() <-chan struct{} {
-	c.activeTransportAccess.Lock()
-	defer c.activeTransportAccess.Unlock()
-	return c.activeTransportUpdated
+	c.tunnel.access.Lock()
+	defer c.tunnel.access.Unlock()
+	return c.tunnel.transportUpdated
 }
 
-func (c *Client) setActiveTransport(session clientSession, transport string) {
-	c.lifecycleAccess.Lock()
-	if c.activeTransportSession == session && (transport == "" || !c.closed && c.terminalError == nil) {
-		c.setActiveTransportWithLifecycleLocked(transport)
-	}
-	c.lifecycleAccess.Unlock()
+func (c *Client) TunnelConfiguration() TunnelConfiguration {
+	c.tunnel.access.Lock()
+	defer c.tunnel.access.Unlock()
+	return cloneTunnelConfiguration(c.tunnel.configuration)
 }
 
-func (c *Client) stopActiveTransport(session clientSession) {
-	c.lifecycleAccess.Lock()
-	if c.activeTransportSession == session {
-		c.activeTransportSession = nil
-		c.setActiveTransportWithLifecycleLocked("")
+func (o *sessionOutput) deliver(ctx context.Context, packet *buf.Buffer) {
+	if packet == nil {
+		return
 	}
-	c.lifecycleAccess.Unlock()
+	if packet.IsEmpty() {
+		packet.Release()
+		return
+	}
+	select {
+	case o.incoming <- packet:
+	case <-ctx.Done():
+		packet.Release()
+	}
 }
 
-func (c *Client) setActiveTransportWithLifecycleLocked(transport string) {
-	c.activeTransportAccess.Lock()
-	if c.activeTransport != transport {
-		c.activeTransport = transport
-		close(c.activeTransportUpdated)
-		c.activeTransportUpdated = make(chan struct{})
+func (o *sessionOutput) drain() {
+	for {
+		select {
+		case packet := <-o.incoming:
+			packet.Release()
+		default:
+			return
+		}
 	}
-	c.activeTransportAccess.Unlock()
+}
+
+func (o *sessionOutput) setTransport(transport string) {
+	p := o.publisher
+	p.access.Lock()
+	if p.active == o {
+		p.setTransportLocked(transport)
+	}
+	p.access.Unlock()
+}
+
+func (p *tunnelPublisher) setTransportLocked(transport string) {
+	if p.transport != transport {
+		p.transport = transport
+		close(p.transportUpdated)
+		p.transportUpdated = make(chan struct{})
+	}
+}
+
+func (o *sessionOutput) stop() {
+	p := o.publisher
+	p.access.Lock()
+	if p.active == o {
+		p.active = nil
+		p.setTransportLocked("")
+	}
+	p.access.Unlock()
+}
+
+func (o *sessionOutput) publish(reason TunnelConfigurationEventReason, configuration TunnelConfiguration) bool {
+	p := o.publisher
+	p.access.Lock()
+	defer p.access.Unlock()
+	if p.active != o {
+		return false
+	}
+	if o.pending != nil {
+		configuration = *o.pending
+		o.pending = nil
+	}
+	o.published = true
+	p.configureLocked(reason, configuration)
+	return true
+}
+
+func (o *sessionOutput) updateConfiguration(reason TunnelConfigurationEventReason, configuration TunnelConfiguration) {
+	p := o.publisher
+	p.access.Lock()
+	defer p.access.Unlock()
+	if p.active != o {
+		return
+	}
+	if !o.published {
+		o.pending = &configuration
+		return
+	}
+	p.configureLocked(reason, configuration)
+}
+
+func (p *tunnelPublisher) configureLocked(reason TunnelConfigurationEventReason, configuration TunnelConfiguration) {
+	p.configuration = normalizeTunnelConfiguration(configuration, p.ipv6Disabled)
+	if p.onConfiguration == nil {
+		return
+	}
+	p.events = append(p.events, TunnelConfigurationEvent{
+		Reason:        reason,
+		Configuration: p.configuration,
+	})
+	p.wake.Signal()
+}
+
+func (p *tunnelPublisher) dispatch(fail func(error)) {
+	for {
+		p.access.Lock()
+		for len(p.events) == 0 && !p.closed {
+			p.wake.Wait()
+		}
+		if p.closed {
+			p.access.Unlock()
+			return
+		}
+		event := p.events[0]
+		p.events[0] = TunnelConfigurationEvent{}
+		p.events = p.events[1:]
+		p.access.Unlock()
+		event.Configuration = cloneTunnelConfiguration(event.Configuration)
+		if err := p.onConfiguration(event); err != nil {
+			fail(E.Errors(errTunnelConfiguration, E.Cause(err, "apply openconnect tunnel configuration")))
+			return
+		}
+	}
+}
+
+func (p *tunnelPublisher) close() {
+	p.access.Lock()
+	p.active = nil
+	p.setTransportLocked("")
+	p.closed = true
+	p.events = nil
+	p.wake.Signal()
+	p.access.Unlock()
 }

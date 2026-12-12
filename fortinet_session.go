@@ -4,11 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"io"
 	"net"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,12 +14,9 @@ import (
 
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 )
 
 const (
-	fortinetTLSConnectTimeout      = 30 * time.Second
 	fortinetTLSClassificationWait  = 250 * time.Millisecond
 	fortinetTLSFailureClassifyWait = 3 * time.Second
 	fortinetMaximumStatusLine      = 8192
@@ -53,13 +48,7 @@ type fortinetBufferedDatagramConn struct {
 	initial []byte
 }
 
-func init() {
-	registerFlavorFrontend(FlavorFortinet, func(client *Client) (flavorFrontend, error) {
-		return &fortinetFrontend{client: client}, nil
-	})
-}
-
-func (f *fortinetFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession) (clientSession, error) {
+func (f *fortinetFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession, output *sessionOutput) (clientSession, error) {
 	state, loaded := obtained.(*fortinetSessionState)
 	if !loaded || state == nil {
 		return nil, E.Extend(ErrProtocolNotSupported, "invalid Fortinet obtained session")
@@ -76,8 +65,8 @@ func (f *fortinetFrontend) ConnectTunnel(ctx context.Context, obtained obtainedS
 	session.pppSession = &pppSession{
 		ctx:     sessionContext,
 		cancel:  cancelSession,
-		client:  f.client,
-		owner:   session,
+		profile: f.profile,
+		output:  output,
 		flavor:  "Fortinet",
 		state:   state,
 		handler: session,
@@ -91,8 +80,8 @@ func (s *fortinetSession) preparePPP() (pppSessionSetup, error) {
 	if configurationErr != nil {
 		return pppSessionSetup{}, configurationErr
 	}
-	if configuration.platform != "" && s.client.options.Logger != nil {
-		s.client.options.Logger.InfoContext(s.ctx, "gateway reports ", configuration.platform)
+	if configuration.platform != "" && s.profile.logger != nil {
+		s.profile.logger.InfoContext(s.ctx, "gateway reports ", configuration.platform)
 	}
 	s.snapshot = s.state.snapshot()
 	reconnectErr := validateFortinetReconnect(configuration, s.snapshot, time.Now())
@@ -100,7 +89,18 @@ func (s *fortinetSession) preparePPP() (pppSessionSetup, error) {
 		return pppSessionSetup{}, reconnectErr
 	}
 	s.configuration = configuration
-	dtlsEnabled := configuration.dtlsEnabled && !s.client.options.NoUDP
+	port, err := endpointPort(s.snapshot.serverURL)
+	if err != nil {
+		return pppSessionSetup{}, err
+	}
+	s.endpoint = pppEndpoint{
+		hostname:   s.snapshot.serverURL.Hostname(),
+		port:       port,
+		peer:       s.snapshot.peer,
+		tlsRequest: configuration.tlsConnectRequest,
+		dtlsPort:   port,
+	}
+	dtlsEnabled := configuration.dtlsEnabled && !s.profile.noUDP
 	carrier, usingDTLS, carrierErr := s.connectInitialPPPCarrier(dtlsEnabled, s.snapshot.skipInitialDTLS)
 	if carrierErr != nil {
 		return pppSessionSetup{}, carrierErr
@@ -111,9 +111,7 @@ func (s *fortinetSession) preparePPP() (pppSessionSetup, error) {
 	}
 	tunnelConfiguration := configuration.configuration
 	if !tunnelConfiguration.RemoteAddress.IsValid() {
-		s.state.access.RLock()
-		tunnelConfiguration.RemoteAddress = s.state.acceptedAddress
-		s.state.access.RUnlock()
+		tunnelConfiguration.RemoteAddress = s.snapshot.peer.load()
 	}
 	proposedIPv4 := configuration.proposedIPv4
 	proposedIPv6 := configuration.proposedIPv6
@@ -131,7 +129,7 @@ func (s *fortinetSession) preparePPP() (pppSessionSetup, error) {
 			},
 			Encapsulation:          pppEncapsulationFortinet,
 			WantIPv4:               configuration.wantIPv4,
-			WantIPv6:               configuration.wantIPv6 && !s.client.options.IPv6Disabled,
+			WantIPv6:               configuration.wantIPv6 && !s.profile.ipv6Disabled,
 			IPv4Address:            proposedIPv4,
 			IPv6Address:            proposedIPv6,
 			LockAddresses:          s.snapshot.hasPreviousAddresses,
@@ -139,7 +137,7 @@ func (s *fortinetSession) preparePPP() (pppSessionSetup, error) {
 			RequestIPv4NameServers: requestNameServers,
 			EchoInterval:           configuration.echoInterval,
 			Deliver: func(packetBuffer *buf.Buffer) {
-				s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
+				s.output.deliver(s.ctx, packetBuffer)
 			},
 		},
 		configuration:   tunnelConfiguration,
@@ -171,105 +169,19 @@ func validateFortinetReconnect(
 	return nil
 }
 
-func (s *fortinetSession) recordAcceptedAddress(connection net.Conn) {
-	acceptedAddress := s.client.connectionPeerAddress(connection)
-	if !acceptedAddress.IsValid() {
-		return
-	}
-	s.state.access.Lock()
-	if !s.state.acceptedAddress.IsValid() {
-		s.state.acceptedAddress = acceptedAddress
-	}
-	s.state.access.Unlock()
-}
-
-func (s *fortinetSession) connectPPPTLS() (pppSessionCarrier, error) {
+func (s *fortinetSession) acceptPPPTLS(tlsConnection net.Conn) (pppSessionCarrier, error) {
 	configuration := s.configuration
-	serverPort, portErr := fortinetURLPort(s.snapshot.serverURL)
-	if portErr != nil {
-		return pppSessionCarrier{}, portErr
-	}
-	destination := M.ParseSocksaddrHostPort(peerDestinationHost(s.snapshot.acceptedAddress, s.snapshot.serverURL.Hostname()), serverPort)
-	dialer := s.client.options.Dialer
-	rawConnection, dialErr := dialer.DialContext(s.ctx, N.NetworkTCP, destination)
-	if dialErr != nil {
-		return pppSessionCarrier{}, E.Cause(dialErr, "connect Fortinet TLS transport")
-	}
-	setupComplete := false
-	defer func() {
-		if !setupComplete {
-			_ = rawConnection.Close()
-		}
-	}()
-	stopCancellation := context.AfterFunc(s.ctx, func() {
-		_ = rawConnection.Close()
-	})
-	defer stopCancellation()
-	deadline := time.Now().Add(fortinetTLSConnectTimeout)
-	if contextDeadline, hasDeadline := s.ctx.Deadline(); hasDeadline && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
-	deadlineErr := rawConnection.SetDeadline(deadline)
-	if deadlineErr != nil {
-		return pppSessionCarrier{}, E.Cause(deadlineErr, "set Fortinet TLS connection deadline")
-	}
-	tlsConfiguration := s.client.tlsConfig.Clone()
-	if tlsConfiguration.ServerName == "" {
-		tlsConfiguration.ServerName = s.snapshot.serverURL.Hostname()
-	}
-	tlsConfiguration.NextProtos = []string{"http/1.1"}
-	tlsConnection := tls.Client(rawConnection, tlsConfiguration)
-	handshakeErr := tlsConnection.HandshakeContext(s.ctx)
-	if handshakeErr != nil {
-		return pppSessionCarrier{}, E.Cause(handshakeErr, "handshake Fortinet TLS transport")
-	}
-	writeErr := writeFortinetBytes(tlsConnection, configuration.tlsConnectRequest)
-	if writeErr != nil {
-		return pppSessionCarrier{}, writeErr
-	}
-	clearDeadlineErr := tlsConnection.SetDeadline(time.Time{})
-	if clearDeadlineErr != nil {
-		return pppSessionCarrier{}, E.Cause(clearDeadlineErr, "clear Fortinet TLS connection deadline")
-	}
-	localSourceIP := s.client.connectionLocalAddress(tlsConnection)
-	s.recordAcceptedAddress(rawConnection)
-	setupComplete = true
 	return pppSessionCarrier{
 		connection: &fortinetTLSConn{
 			Conn:                tlsConnection,
 			classificationReady: make(chan struct{}),
 		},
-		localSourceIP: localSourceIP,
-		mtu:           configuration.configuration.MTU,
+		mtu: configuration.configuration.MTU,
 	}, nil
 }
 
-func (s *fortinetSession) connectPPPDTLS(ctx context.Context) (pppSessionCarrier, error) {
+func (s *fortinetSession) acceptPPPDTLS(ctx context.Context, connection *certificateDTLSConn) (pppSessionCarrier, error) {
 	configuration := s.configuration
-	serverPort, portErr := fortinetURLPort(s.snapshot.serverURL)
-	if portErr != nil {
-		return pppSessionCarrier{}, portErr
-	}
-	tlsConfiguration := s.client.tlsConfig.Clone()
-	if tlsConfiguration.ServerName == "" {
-		tlsConfiguration.ServerName = s.snapshot.serverURL.Hostname()
-	}
-	connection, connectErr := connectCertificateDTLS(ctx, certificateDTLSNegotiation{
-		Address:    net.JoinHostPort(peerDestinationHost(s.snapshot.acceptedAddress, s.snapshot.serverURL.Hostname()), strconv.Itoa(int(serverPort))),
-		ServerName: s.snapshot.serverURL.Hostname(),
-		TLSConfig:  tlsConfiguration,
-		Dialer:     s.client.options.Dialer,
-		MTU:        fortinetDTLSRecordMTU(s.snapshot.acceptedAddress),
-	})
-	if connectErr != nil {
-		return pppSessionCarrier{}, connectErr
-	}
-	setupComplete := false
-	defer func() {
-		if !setupComplete {
-			_ = connection.Close()
-		}
-	}()
 	if connection.DataMTU() > 0 && len(configuration.dtlsConnectRequest) > connection.DataMTU() {
 		return pppSessionCarrier{}, E.New("DTLS client hello exceeds negotiated datagram MTU")
 	}
@@ -282,14 +194,10 @@ func (s *fortinetSession) connectPPPDTLS(ctx context.Context) (pppSessionCarrier
 		return pppSessionCarrier{}, E.New("DTLS data MTU is too small for PPP")
 	}
 	tunnelMTU := min(int(configuration.configuration.MTU), dataMTU)
-	localSourceIP := s.client.connectionLocalAddress(connection)
-	s.recordAcceptedAddress(connection)
-	setupComplete = true
 	return pppSessionCarrier{
-		connection:    applicationConnection,
-		datagram:      true,
-		localSourceIP: localSourceIP,
-		mtu:           uint32(tunnelMTU),
+		connection: applicationConnection,
+		datagram:   true,
+		mtu:        uint32(tunnelMTU),
 	}, nil
 }
 
@@ -359,28 +267,6 @@ func validFortinetPPPDatagram(content []byte) bool {
 	}
 	payloadLength := int(binary.BigEndian.Uint16(content[4:6]))
 	return payloadLength > 0 && payloadLength+6 == len(content)
-}
-
-func fortinetDTLSRecordMTU(acceptedAddress netip.Addr) int {
-	if !acceptedAddress.Is4() {
-		return 1232
-	}
-	return 1400
-}
-
-func writeFortinetBytes(connection net.Conn, content []byte) error {
-	written := 0
-	for written < len(content) {
-		count, writeErr := connection.Write(content[written:])
-		if writeErr != nil {
-			return E.Cause(writeErr, "write Fortinet tunnel request")
-		}
-		if count <= 0 {
-			return E.New("short Fortinet tunnel request write")
-		}
-		written += count
-	}
-	return nil
 }
 
 func (c *fortinetTLSConn) Write(content []byte) (int, error) {

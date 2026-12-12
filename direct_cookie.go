@@ -27,10 +27,6 @@ func (a *completedAuthentication) Advance(_ context.Context, _ *authenticationRe
 	return session, nil, nil
 }
 
-func (a *completedAuthentication) Done() <-chan error {
-	return nil
-}
-
 func (a *completedAuthentication) Close() error {
 	session := a.session
 	a.session = nil

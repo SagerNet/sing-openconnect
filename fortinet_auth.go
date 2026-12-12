@@ -29,7 +29,8 @@ const (
 )
 
 type fortinetFrontend struct {
-	client *Client
+	hostCheck *FortinetHostCheckOptions
+	profile   *clientProfile
 }
 
 type fortinetAuthentication struct {
@@ -43,7 +44,7 @@ type fortinetAuthentication struct {
 	realm             string
 	username          string
 	currentForm       *fortinetAuthenticationForm
-	tokenGenerator    *softwareTokenGenerator
+	attempt           *authenticationAttempt
 	requests          int
 	started           bool
 	completed         bool
@@ -65,7 +66,7 @@ type fortinetSessionState struct {
 	access               sync.RWMutex
 	frontend             *fortinetFrontend
 	serverURL            *url.URL
-	acceptedAddress      netip.Addr
+	peer                 pinnedPeer
 	jar                  http.CookieJar
 	svpnCookie           string
 	configurationOnce    sync.Once
@@ -85,7 +86,7 @@ type fortinetSessionState struct {
 
 type fortinetSessionSnapshot struct {
 	serverURL            *url.URL
-	acceptedAddress      netip.Addr
+	peer                 *pinnedPeer
 	jar                  http.CookieJar
 	svpnCookie           string
 	previousIPv4         netip.Prefix
@@ -97,10 +98,10 @@ type fortinetSessionSnapshot struct {
 	skipInitialDTLS      bool
 }
 
-func (f *fortinetFrontend) BeginAuthentication() authContinuation {
-	f.client.httpTransport.CloseIdleConnections()
-	serverURL := cloneFortinetURL(f.client.serverURL)
-	directCookie := f.client.takeDirectCookie()
+func (f *fortinetFrontend) BeginAuthentication(attempt *authenticationAttempt) authContinuation {
+	f.profile.network.httpTransport.CloseIdleConnections()
+	serverURL := cloneFortinetURL(f.profile.serverURL)
+	directCookie := attempt.cookie
 	if directCookie != "" {
 		jar, values, directErr := newDirectCookieJar(serverURL, directCookie, "SVPNCOOKIE")
 		svpnCookie := values["SVPNCOOKIE"]
@@ -118,25 +119,15 @@ func (f *fortinetFrontend) BeginAuthentication() authContinuation {
 		}
 	}
 	jar, initializationErr := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
-	authenticationClient := &http.Client{
-		Transport: f.client.wrapHTTPTransport(f.client.httpTransport),
-		Jar:       jar,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	authenticationClient := f.profile.network.newHTTPClient(f.profile.network.httpTransport, jar)
 	return &fortinetAuthentication{
 		frontend:          f,
 		initializationErr: initializationErr,
 		httpClient:        authenticationClient,
 		jar:               jar,
 		currentURL:        serverURL,
-		tokenGenerator:    newSoftwareTokenGenerator(f.client.options.Token),
+		attempt:           attempt,
 	}
-}
-
-func (a *fortinetAuthentication) Done() <-chan error {
-	return nil
 }
 
 func (a *fortinetAuthentication) Close() error {
@@ -423,7 +414,7 @@ func (a *fortinetAuthentication) completeAuthenticatedResponse(
 	httpResponse fortinetHTTPResponse,
 	state *fortinetSessionState,
 ) (obtainedSession, *authenticationRequest, error) {
-	hostCheckOptions := a.frontend.client.options.FortinetHostCheck
+	hostCheckOptions := a.frontend.hostCheck
 	if hostCheckOptions != nil && hostCheckOptions.HostCheck != "" {
 		hostCheckAction, loaded, parseErr := parseFortinetHostCheckAction(httpResponse.body)
 		if parseErr != nil {
@@ -465,7 +456,7 @@ func (a *fortinetAuthentication) submitHostCheck(
 	if resolveErr != nil {
 		return fortinetHTTPResponse{}, markTerminal(E.Cause(resolveErr, "resolve Fortinet hostcheck action"))
 	}
-	if !equalFortinetEndpoint(responseURL, requestURL) {
+	if !sameEndpoint(responseURL, requestURL) {
 		return fortinetHTTPResponse{}, markTerminal(E.New("hostcheck action changed the accepted origin"))
 	}
 	validationErr := validateHTTPSRequestURL(requestURL)
@@ -483,7 +474,7 @@ func (a *fortinetAuthentication) submitHostCheck(
 }
 
 func (a *fortinetAuthentication) beginSAMLAuthentication(browserURL *url.URL) (obtainedSession, *authenticationRequest, error) {
-	if a.frontend.client.options.ExternalAuthDisabled {
+	if a.frontend.profile.externalAuthDisabled {
 		return nil, nil, markTerminal(E.Extend(ErrProtocolNotSupported, "gateway requested disabled external authentication"))
 	}
 	validationErr := validateHTTPSRequestURL(browserURL)
@@ -492,7 +483,7 @@ func (a *fortinetAuthentication) beginSAMLAuthentication(browserURL *url.URL) (o
 	}
 	a.access.Lock()
 	currentURL := cloneFortinetURL(a.currentURL)
-	if currentURL == nil || !equalFortinetEndpoint(currentURL, browserURL) {
+	if currentURL == nil || !sameEndpoint(currentURL, browserURL) {
 		a.access.Unlock()
 		return nil, nil, markTerminal(E.New("SAML authentication changed the accepted origin"))
 	}
@@ -565,7 +556,7 @@ func parseFortinetSAMLCallback(callback string) (string, error) {
 		callbackURL.Port() == "" || callbackURL.EscapedPath() != "/" || callbackURL.Fragment != "" || callbackURL.Opaque != "" {
 		return "", E.New("Fortinet SAML callback URL is invalid")
 	}
-	_, portErr := fortinetURLPort(callbackURL)
+	_, portErr := endpointPort(callbackURL)
 	if portErr != nil {
 		return "", portErr
 	}
@@ -618,11 +609,11 @@ func (a *fortinetAuthentication) buildAuthenticationRequest(
 		if initial && field.name == "credential" {
 			requestField.CacheKey = authCachePassword
 		}
-		if !initial && (field.name == "code" || field.name == "credential") && field.kind == AuthFormFieldPassword && a.tokenGenerator.CanGenerate(form.message) {
+		if !initial && (field.name == "code" || field.name == "credential") && field.kind == AuthFormFieldPassword && a.attempt.token.CanGenerate(form.message) {
 			requestField.Kind = authFormFieldToken
 			tokenMessage := form.message
 			requestField.Automatic = func(ctx context.Context) (string, error) {
-				return a.tokenGenerator.Generate(ctx, tokenMessage)
+				return a.attempt.token.Generate(ctx, tokenMessage)
 			}
 		}
 		request.Fields = append(request.Fields, requestField)
@@ -643,7 +634,7 @@ func (a *fortinetAuthentication) authenticationPostURL(form *fortinetAuthenticat
 		if resolveErr != nil {
 			return nil, markTerminal(E.Cause(resolveErr, "resolve Fortinet HTML challenge action"))
 		}
-		if !equalFortinetEndpoint(currentURL, resolvedURL) {
+		if !sameEndpoint(currentURL, resolvedURL) {
 			return nil, markTerminal(E.New("HTML challenge action changed the accepted origin"))
 		}
 		requestURL = resolvedURL
@@ -677,14 +668,14 @@ func (a *fortinetAuthentication) doAuthenticationRequest(
 		return fortinetHTTPResponse{}, markTerminal(E.Cause(requestErr, "create Fortinet authentication request"))
 	}
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", fortinetUserAgent(a.frontend.client))
+	request.Header.Set("User-Agent", fortinetUserAgent(a.frontend.profile))
 	if method == http.MethodPost {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 	var acceptedAddress netip.Addr
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			acceptedAddress = a.frontend.client.connectionPeerAddress(info.Conn)
+			acceptedAddress = a.frontend.profile.network.connectionPeerAddress(info.Conn)
 		},
 	}
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
@@ -733,14 +724,14 @@ func (a *fortinetAuthentication) prepareAuthenticationRedirect(currentURL *url.U
 	if validationErr != nil {
 		return markTerminal(validationErr)
 	}
-	if equalFortinetEndpoint(currentURL, location) {
+	if sameEndpoint(currentURL, location) {
 		return nil
 	}
 	jar, jarErr := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	if jarErr != nil {
 		return markTerminal(E.Cause(jarErr, "create Fortinet redirected authentication cookie jar"))
 	}
-	a.frontend.client.httpTransport.CloseIdleConnections()
+	a.frontend.profile.network.httpTransport.CloseIdleConnections()
 	a.access.Lock()
 	a.jar = jar
 	a.httpClient.Jar = jar
@@ -768,11 +759,11 @@ func (a *fortinetAuthentication) sessionFromCookies(requestURL *url.URL) (*forti
 		return nil, nil
 	}
 	return &fortinetSessionState{
-		frontend:        a.frontend,
-		serverURL:       cloneFortinetURL(requestURL),
-		acceptedAddress: acceptedAddress,
-		jar:             jar,
-		svpnCookie:      svpnCookie,
+		frontend:   a.frontend,
+		serverURL:  cloneFortinetURL(requestURL),
+		peer:       pinnedPeer{address: acceptedAddress},
+		jar:        jar,
+		svpnCookie: svpnCookie,
 	}, nil
 }
 
@@ -895,38 +886,11 @@ func newFortinetEndpointURL(serverURL *url.URL, path string) *url.URL {
 	return endpointURL
 }
 
-func equalFortinetEndpoint(left *url.URL, right *url.URL) bool {
-	if left == nil || right == nil || !strings.EqualFold(left.Scheme, right.Scheme) || !strings.EqualFold(left.Hostname(), right.Hostname()) {
-		return false
-	}
-	leftPort, leftErr := fortinetURLPort(left)
-	rightPort, rightErr := fortinetURLPort(right)
-	return leftErr == nil && rightErr == nil && leftPort == rightPort
-}
-
-func fortinetUserAgent(client *Client) string {
-	if client.options.UserAgent != "" {
-		return client.options.UserAgent
+func fortinetUserAgent(profile *clientProfile) string {
+	if profile.userAgent != "" {
+		return profile.userAgent
 	}
 	return fortinetProtocolUserAgent
-}
-
-func fortinetURLPort(serverURL *url.URL) (uint16, error) {
-	if serverURL == nil {
-		return 0, E.New("endpoint URL is empty")
-	}
-	portText := serverURL.Port()
-	if portText == "" {
-		if strings.EqualFold(serverURL.Scheme, "https") {
-			return 443, nil
-		}
-		return 0, E.New("endpoint has no port")
-	}
-	port, parseErr := strconv.ParseUint(portText, 10, 16)
-	if parseErr != nil || port == 0 {
-		return 0, E.New("endpoint has an invalid port: ", portText)
-	}
-	return uint16(port), nil
 }
 
 func (s *fortinetSessionState) snapshot() fortinetSessionSnapshot {
@@ -934,7 +898,7 @@ func (s *fortinetSessionState) snapshot() fortinetSessionSnapshot {
 	defer s.access.RUnlock()
 	return fortinetSessionSnapshot{
 		serverURL:            cloneFortinetURL(s.serverURL),
-		acceptedAddress:      s.acceptedAddress,
+		peer:                 &s.peer,
 		jar:                  s.jar,
 		svpnCookie:           s.svpnCookie,
 		previousIPv4:         s.previousIPv4,
@@ -1006,7 +970,8 @@ func (s *fortinetSessionState) Close() error {
 
 func (f *fortinetFrontend) logout(ctx context.Context, snapshot fortinetSessionSnapshot) error {
 	logoutURL := newFortinetEndpointURL(snapshot.serverURL, "/remote/logout")
-	logoutClient, transport, _, clientErr := f.newPinnedHTTPClient(snapshot)
+	f.profile.network.httpTransport.CloseIdleConnections()
+	logoutClient, transport, clientErr := f.profile.network.newPinnedHTTPClient(snapshot.serverURL, snapshot.peer, snapshot.jar, "Fortinet")
 	if clientErr != nil {
 		return clientErr
 	}
@@ -1016,7 +981,7 @@ func (f *fortinetFrontend) logout(ctx context.Context, snapshot fortinetSessionS
 		return E.Cause(requestErr, "create Fortinet logout request")
 	}
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", fortinetUserAgent(f.client))
+	request.Header.Set("User-Agent", fortinetUserAgent(f.profile))
 	response, responseErr := logoutClient.Do(request)
 	if responseErr != nil {
 		return E.Cause(responseErr, "send Fortinet logout request")
@@ -1033,18 +998,4 @@ func (f *fortinetFrontend) logout(ctx context.Context, snapshot fortinetSessionS
 		return E.New("logout returned HTTP ", response.StatusCode)
 	}
 	return nil
-}
-
-func (f *fortinetFrontend) newPinnedHTTPClient(
-	snapshot fortinetSessionSnapshot,
-) (*http.Client, *http.Transport, *pinnedHTTPPeer, error) {
-	if snapshot.serverURL == nil || snapshot.jar == nil {
-		return nil, nil, nil, E.New("accepted endpoint is incomplete")
-	}
-	expectedPort, portErr := fortinetURLPort(snapshot.serverURL)
-	if portErr != nil {
-		return nil, nil, nil, portErr
-	}
-	f.client.httpTransport.CloseIdleConnections()
-	return newPinnedHTTPClient(f.client, snapshot.serverURL, snapshot.acceptedAddress, snapshot.jar, expectedPort, "Fortinet")
 }

@@ -28,8 +28,7 @@ const (
 )
 
 type f5Frontend struct {
-	client        *Client
-	localHostname string
+	profile *clientProfile
 }
 
 type f5Authentication struct {
@@ -41,7 +40,7 @@ type f5Authentication struct {
 	currentURL          *url.URL
 	currentAddress      netip.Addr
 	currentForm         *f5AuthenticationForm
-	tokenGenerator      *softwareTokenGenerator
+	attempt             *authenticationAttempt
 	requests            int
 	formNumber          int
 	seenHTMLForm        bool
@@ -66,7 +65,7 @@ type f5SessionState struct {
 	access                   sync.RWMutex
 	frontend                 *f5Frontend
 	serverURL                *url.URL
-	acceptedAddress          netip.Addr
+	peer                     pinnedPeer
 	jar                      http.CookieJar
 	mrhSession               string
 	f5ST                     string
@@ -85,7 +84,7 @@ type f5SessionState struct {
 
 type f5SessionSnapshot struct {
 	serverURL                *url.URL
-	acceptedAddress          netip.Addr
+	peer                     *pinnedPeer
 	jar                      http.CookieJar
 	mrhSession               string
 	f5ST                     string
@@ -96,10 +95,10 @@ type f5SessionSnapshot struct {
 	skipInitialDTLS          bool
 }
 
-func (f *f5Frontend) BeginAuthentication() authContinuation {
-	f.client.httpTransport.CloseIdleConnections()
-	serverURL := cloneF5URL(f.client.serverURL)
-	directCookie := f.client.takeDirectCookie()
+func (f *f5Frontend) BeginAuthentication(attempt *authenticationAttempt) authContinuation {
+	f.profile.network.httpTransport.CloseIdleConnections()
+	serverURL := cloneF5URL(f.profile.serverURL)
+	directCookie := attempt.cookie
 	if directCookie != "" {
 		jar, values, directErr := newDirectCookieJar(serverURL, directCookie, "MRHSession")
 		mrhSession := values["MRHSession"]
@@ -120,25 +119,15 @@ func (f *f5Frontend) BeginAuthentication() authContinuation {
 		}
 	}
 	jar, initializationErr := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
-	authenticationClient := &http.Client{
-		Transport: f.client.wrapHTTPTransport(f.client.httpTransport),
-		Jar:       jar,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	authenticationClient := f.profile.network.newHTTPClient(f.profile.network.httpTransport, jar)
 	return &f5Authentication{
 		frontend:          f,
 		initializationErr: initializationErr,
 		httpClient:        authenticationClient,
 		jar:               jar,
 		currentURL:        serverURL,
-		tokenGenerator:    newSoftwareTokenGenerator(f.client.options.Token),
+		attempt:           attempt,
 	}
-}
-
-func (a *f5Authentication) Done() <-chan error {
-	return nil
 }
 
 func (a *f5Authentication) Close() error {
@@ -222,12 +211,12 @@ func (a *f5Authentication) Advance(
 		}
 		requestURL = resolvedURL
 	}
-	if !equalF5Endpoint(a.currentURL, requestURL) {
+	if !sameEndpoint(a.currentURL, requestURL) {
 		resetErr := a.resetAuthenticationJar()
 		if resetErr != nil {
 			return nil, nil, markTerminal(resetErr)
 		}
-		a.frontend.client.httpTransport.CloseIdleConnections()
+		a.frontend.profile.network.httpTransport.CloseIdleConnections()
 		a.access.Lock()
 		a.currentAddress = netip.Addr{}
 		a.access.Unlock()
@@ -289,12 +278,12 @@ func (a *f5Authentication) doAuthenticationExchange(
 			if validationErr != nil {
 				return nil, nil, markTerminal(validationErr)
 			}
-			if !equalF5Endpoint(httpResponse.requestURL, location) {
+			if !sameEndpoint(httpResponse.requestURL, location) {
 				resetErr := a.resetAuthenticationJar()
 				if resetErr != nil {
 					return nil, nil, markTerminal(resetErr)
 				}
-				a.frontend.client.httpTransport.CloseIdleConnections()
+				a.frontend.profile.network.httpTransport.CloseIdleConnections()
 				a.access.Lock()
 				a.currentAddress = netip.Addr{}
 				a.access.Unlock()
@@ -339,14 +328,14 @@ func (a *f5Authentication) doAuthenticationRequest(
 	}
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", f5UserAgent(a.frontend.client))
+	request.Header.Set("User-Agent", f5UserAgent(a.frontend.profile))
 	if method == http.MethodPost {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
 	var acceptedAddress netip.Addr
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			acceptedAddress = a.frontend.client.connectionPeerAddress(info.Conn)
+			acceptedAddress = a.frontend.profile.network.connectionPeerAddress(info.Conn)
 		},
 	}
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
@@ -393,8 +382,8 @@ func (a *f5Authentication) authenticationRequestFromDocument(
 		return nil, nil, markTerminal(parseErr)
 	}
 	for _, warning := range warnings {
-		if a.frontend.client.options.Logger != nil {
-			a.frontend.client.options.Logger.WarnContext(a.frontend.client.options.Context, warning)
+		if a.frontend.profile.logger != nil {
+			a.frontend.profile.logger.WarnContext(a.frontend.profile.ctx, warning)
 		}
 	}
 	a.access.Lock()
@@ -459,36 +448,20 @@ func (a *f5Authentication) buildAuthenticationRequestLocked(
 		if stablePrimaryPassword && field.kind == AuthFormFieldPassword && !primaryPasswordAssigned {
 			requestField.CacheKey = authCachePassword
 			primaryPasswordAssigned = true
-		} else if field.kind == AuthFormFieldPassword && a.tokenGenerator.CanGenerate(form.message) {
+		} else if field.kind == AuthFormFieldPassword && a.attempt.token.CanGenerate(form.message) {
 			requestField.Kind = authFormFieldToken
 			tokenMessage := form.message
 			requestField.Automatic = func(ctx context.Context) (string, error) {
-				return a.tokenGenerator.Generate(ctx, tokenMessage)
+				return a.attempt.token.Generate(ctx, tokenMessage)
 			}
 		}
 		if field.kind == AuthFormFieldSelect && field.name == "domain" {
 			requestField.CacheKey = authCacheAuthGroup
-			a.normalizeConfiguredDomainLocked(&requestField)
+			a.attempt.matchGroup(requestField.Options)
 		}
 		request.Fields = append(request.Fields, requestField)
 	}
 	return request
-}
-
-func (a *f5Authentication) normalizeConfiguredDomainLocked(field *authenticationRequestField) {
-	a.frontend.client.authChallengeAccess.Lock()
-	configuredDomain := a.frontend.client.stableCredentials[authCacheAuthGroup]
-	a.frontend.client.authChallengeAccess.Unlock()
-	if configuredDomain == "" {
-		return
-	}
-	for _, choice := range field.Options {
-		if configuredDomain == choice.Value || configuredDomain == choice.Label {
-			a.frontend.client.storeStableCredential(authCacheAuthGroup, choice.Value)
-			return
-		}
-	}
-	a.frontend.client.clearStableCredentials(authCacheAuthGroup)
 }
 
 func (a *f5Authentication) sessionFromCookies(requestURL *url.URL) (*f5SessionState, error) {
@@ -515,7 +488,7 @@ func (a *f5Authentication) sessionFromCookies(requestURL *url.URL) (*f5SessionSt
 	return &f5SessionState{
 		frontend:                 a.frontend,
 		serverURL:                cloneF5URL(requestURL),
-		acceptedAddress:          acceptedAddress,
+		peer:                     pinnedPeer{address: acceptedAddress},
 		jar:                      jar,
 		mrhSession:               mrhSession,
 		f5ST:                     f5ST,
@@ -622,36 +595,9 @@ func isF5RedirectStatus(statusCode int) bool {
 	}
 }
 
-func equalF5Endpoint(left *url.URL, right *url.URL) bool {
-	if left == nil || right == nil || !strings.EqualFold(left.Scheme, right.Scheme) || !strings.EqualFold(left.Hostname(), right.Hostname()) {
-		return false
-	}
-	leftPort, leftErr := f5URLPort(left)
-	rightPort, rightErr := f5URLPort(right)
-	return leftErr == nil && rightErr == nil && leftPort == rightPort
-}
-
-func f5URLPort(serverURL *url.URL) (uint16, error) {
-	if serverURL == nil {
-		return 0, E.New("endpoint URL is empty")
-	}
-	portText := serverURL.Port()
-	if portText == "" {
-		if strings.EqualFold(serverURL.Scheme, "https") {
-			return 443, nil
-		}
-		return 0, E.New("endpoint has no port")
-	}
-	port, parseErr := strconv.ParseUint(portText, 10, 16)
-	if parseErr != nil || port == 0 {
-		return 0, E.New("endpoint has an invalid port: ", portText)
-	}
-	return uint16(port), nil
-}
-
-func f5UserAgent(client *Client) string {
-	if client.options.UserAgent != "" {
-		return client.options.UserAgent
+func f5UserAgent(profile *clientProfile) string {
+	if profile.userAgent != "" {
+		return profile.userAgent
 	}
 	return f5DefaultUserAgent
 }
@@ -669,7 +615,7 @@ func (s *f5SessionState) snapshot() f5SessionSnapshot {
 	defer s.access.RUnlock()
 	return f5SessionSnapshot{
 		serverURL:                cloneF5URL(s.serverURL),
-		acceptedAddress:          s.acceptedAddress,
+		peer:                     &s.peer,
 		jar:                      s.jar,
 		mrhSession:               s.mrhSession,
 		f5ST:                     s.f5ST,
@@ -741,7 +687,8 @@ func (f *f5Frontend) logout(ctx context.Context, snapshot f5SessionSnapshot) err
 	logoutURL.Path = "/vdesk/hangup.php3"
 	logoutURL.RawPath = ""
 	logoutURL.RawQuery = "hangup_error=1"
-	logoutClient, transport, _, clientErr := f.newPinnedHTTPClient(snapshot)
+	f.profile.network.httpTransport.CloseIdleConnections()
+	logoutClient, transport, clientErr := f.profile.network.newPinnedHTTPClient(snapshot.serverURL, snapshot.peer, snapshot.jar, "F5")
 	if clientErr != nil {
 		return clientErr
 	}
@@ -752,7 +699,7 @@ func (f *f5Frontend) logout(ctx context.Context, snapshot f5SessionSnapshot) err
 	}
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", f5UserAgent(f.client))
+	request.Header.Set("User-Agent", f5UserAgent(f.profile))
 	response, responseErr := logoutClient.Do(request)
 	if responseErr != nil {
 		return E.Cause(responseErr, "send F5 logout request")
@@ -772,18 +719,4 @@ func (f *f5Frontend) logout(ctx context.Context, snapshot f5SessionSnapshot) err
 		return E.New("logout returned HTTP ", response.StatusCode)
 	}
 	return nil
-}
-
-func (f *f5Frontend) newPinnedHTTPClient(
-	snapshot f5SessionSnapshot,
-) (*http.Client, *http.Transport, *pinnedHTTPPeer, error) {
-	if snapshot.serverURL == nil || snapshot.jar == nil {
-		return nil, nil, nil, E.New("accepted endpoint is incomplete")
-	}
-	expectedPort, portErr := f5URLPort(snapshot.serverURL)
-	if portErr != nil {
-		return nil, nil, nil, portErr
-	}
-	f.client.httpTransport.CloseIdleConnections()
-	return newPinnedHTTPClient(f.client, snapshot.serverURL, snapshot.acceptedAddress, snapshot.jar, expectedPort, "F5")
 }

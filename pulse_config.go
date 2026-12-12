@@ -50,7 +50,7 @@ type pulseConfigurationAccumulator struct {
 
 func readPulseConfiguration(
 	ctx context.Context,
-	client *Client,
+	profile *clientProfile,
 	connection *pulseIFTConnection,
 	acceptedAddress netip.Addr,
 	authenticationExpires time.Time,
@@ -67,8 +67,8 @@ func readPulseConfiguration(
 			return nil, err
 		}
 		if frame.vendor != pulseVendorJuniper {
-			if client.options.Logger != nil {
-				client.options.Logger.DebugContext(ctx, "Ignoring Pulse configuration frame from unknown vendor: ", frame.vendor)
+			if profile.logger != nil {
+				profile.logger.DebugContext(ctx, "Ignoring Pulse configuration frame from unknown vendor: ", frame.vendor)
 			}
 			continue
 		}
@@ -76,8 +76,8 @@ func readPulseConfiguration(
 			break
 		}
 		if frame.frameType != 1 || len(frame.payload) < 28 {
-			if client.options.Logger != nil {
-				client.options.Logger.DebugContext(ctx, "Ignoring unknown Pulse configuration frame type: ", frame.frameType)
+			if profile.logger != nil {
+				profile.logger.DebugContext(ctx, "Ignoring unknown Pulse configuration frame type: ", frame.frameType)
 			}
 			continue
 		}
@@ -88,19 +88,19 @@ func readPulseConfiguration(
 		identifier := binary.BigEndian.Uint32(frame.payload[16:20])
 		switch identifier {
 		case 0x2c20f000, 0x2e20f000:
-			err = parsePulseMainConfiguration(ctx, client, frame.payload, &accumulator)
+			err = parsePulseMainConfiguration(ctx, profile, frame.payload, &accumulator)
 			if err != nil {
 				destroyPulseESPConfiguration(espConfiguration)
 				return nil, markTerminal(E.Cause(err, "parse Pulse main configuration"))
 			}
 		case 0x21202400:
-			if client.options.NoUDP || !acceptedAddress.IsValid() {
+			if profile.noUDP || !acceptedAddress.IsValid() {
 				continue
 			}
 			newESP, responsePayload, parseErr := parsePulseESPConfiguration(frame.payload, accumulator, acceptedAddress)
 			if parseErr != nil {
-				if client.options.Logger != nil {
-					client.options.Logger.WarnContext(ctx, "Ignoring unusable Pulse ESP configuration; using IF-T/TLS: ", parseErr)
+				if profile.logger != nil {
+					profile.logger.WarnContext(ctx, "Ignoring unusable Pulse ESP configuration; using IF-T/TLS: ", parseErr)
 				}
 				continue
 			}
@@ -117,8 +117,8 @@ func readPulseConfiguration(
 			destroyPulseESPConfiguration(espConfiguration)
 			espConfiguration = newESP
 		default:
-			if client.options.Logger != nil {
-				client.options.Logger.DebugContext(ctx, "Ignoring unknown Pulse configuration identifier: ", identifier)
+			if profile.logger != nil {
+				profile.logger.DebugContext(ctx, "Ignoring unknown Pulse configuration identifier: ", identifier)
 			}
 		}
 	}
@@ -126,7 +126,7 @@ func readPulseConfiguration(
 		destroyPulseESPConfiguration(espConfiguration)
 		return nil, markTerminal(E.New("server returned insufficient tunnel configuration"))
 	}
-	if client.options.IPv6Disabled {
+	if profile.ipv6Disabled {
 		accumulator.assignedIPv6 = netip.Addr{}
 		if !accumulator.assignedIPv4.IsValid() {
 			destroyPulseESPConfiguration(espConfiguration)
@@ -156,7 +156,7 @@ func readPulseConfiguration(
 	accumulator.configuration.RemoteAddress = acceptedAddress.Unmap()
 	accumulator.configuration = normalizeTunnelConfiguration(
 		accumulator.configuration,
-		client.options.IPv6Disabled,
+		profile.ipv6Disabled,
 	)
 	return &pulseTunnelConfiguration{
 		configuration: accumulator.configuration,
@@ -180,7 +180,7 @@ func pulseConfigurationEnvelopeValid(payload []byte) bool {
 
 func parsePulseMainConfiguration(
 	ctx context.Context,
-	client *Client,
+	profile *clientProfile,
 	payload []byte,
 	accumulator *pulseConfigurationAccumulator,
 ) error {
@@ -197,7 +197,7 @@ func parsePulseMainConfiguration(
 			if attributeLength < 8 || attributeLength > len(section)-offset {
 				return E.New("invalid Pulse leading attribute block length: ", attributeLength)
 			}
-			err := parsePulseAttributeBlock(ctx, client, section[offset:offset+attributeLength], accumulator)
+			err := parsePulseAttributeBlock(ctx, profile, section[offset:offset+attributeLength], accumulator)
 			if err != nil {
 				return err
 			}
@@ -231,7 +231,7 @@ func parsePulseMainConfiguration(
 	if attributeLength != len(section)-offset {
 		return E.New("final attribute block length mismatch")
 	}
-	err := parsePulseAttributeBlock(ctx, client, section[offset:], accumulator)
+	err := parsePulseAttributeBlock(ctx, profile, section[offset:], accumulator)
 	if err != nil {
 		return err
 	}
@@ -241,7 +241,7 @@ func parsePulseMainConfiguration(
 
 func parsePulseAttributeBlock(
 	ctx context.Context,
-	client *Client,
+	profile *clientProfile,
 	content []byte,
 	accumulator *pulseConfigurationAccumulator,
 ) error {
@@ -258,7 +258,7 @@ func parsePulseAttributeBlock(
 		if attributeLength > len(content)-4 {
 			return E.New("attribute exceeds its containing block")
 		}
-		err := applyPulseAttribute(ctx, client, accumulator, attributeType, content[4:4+attributeLength])
+		err := applyPulseAttribute(ctx, profile, accumulator, attributeType, content[4:4+attributeLength])
 		if err != nil {
 			return err
 		}
@@ -269,7 +269,7 @@ func parsePulseAttributeBlock(
 
 func applyPulseAttribute(
 	ctx context.Context,
-	client *Client,
+	profile *clientProfile,
 	accumulator *pulseConfigurationAccumulator,
 	attributeType uint16,
 	content []byte,
@@ -313,7 +313,7 @@ func applyPulseAttribute(
 			accumulator.configuration.NBNS = append(accumulator.configuration.NBNS, address)
 		}
 	case 0x0008:
-		if client.options.IPv6Disabled {
+		if profile.ipv6Disabled {
 			return nil
 		}
 		if len(content) != 17 || content[16] > 128 {
@@ -326,7 +326,7 @@ func applyPulseAttribute(
 		accumulator.assignedIPv6 = address
 		accumulator.configuration.Addresses = append(accumulator.configuration.Addresses, netip.PrefixFrom(address, int(content[16])))
 	case 0x000a:
-		if client.options.IPv6Disabled {
+		if profile.ipv6Disabled {
 			return nil
 		}
 		if len(content) != 16 {
@@ -340,7 +340,7 @@ func applyPulseAttribute(
 			accumulator.configuration.DNS = append(accumulator.configuration.DNS, address)
 		}
 	case 0x000f, 0x0010:
-		if client.options.IPv6Disabled {
+		if profile.ipv6Disabled {
 			return nil
 		}
 		if len(content) != 17 || content[16] > 128 {
@@ -426,8 +426,8 @@ func applyPulseAttribute(
 		}
 	case 0x4009, 0x4023, 0x400b, 0x401e:
 	default:
-		if client.options.Logger != nil {
-			client.options.Logger.DebugContext(ctx, "Ignoring unknown Pulse configuration attribute: ", attributeType)
+		if profile.logger != nil {
+			profile.logger.DebugContext(ctx, "Ignoring unknown Pulse configuration attribute: ", attributeType)
 		}
 	}
 	return nil
