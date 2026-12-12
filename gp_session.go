@@ -24,7 +24,8 @@ const (
 type gpSession struct {
 	ctx                  context.Context
 	cancel               context.CancelFunc
-	client               *Client
+	profile              *clientProfile
+	output               *sessionOutput
 	state                *gpSessionState
 	snapshot             gpSessionSnapshot
 	access               sync.RWMutex
@@ -46,12 +47,13 @@ type gpSession struct {
 	nextHIPCheckDeadline time.Time
 }
 
-func newGPSession(ctx context.Context, client *Client, state *gpSessionState, snapshot gpSessionSnapshot) *gpSession {
+func newGPSession(ctx context.Context, profile *clientProfile, output *sessionOutput, state *gpSessionState, snapshot gpSessionSnapshot) *gpSession {
 	sessionContext, cancel := context.WithCancel(ctx)
 	return &gpSession{
 		ctx:      sessionContext,
 		cancel:   cancel,
-		client:   client,
+		profile:  profile,
+		output:   output,
 		state:    state,
 		snapshot: snapshot,
 		phase:    gpSessionPhaseStarting,
@@ -105,18 +107,14 @@ func (s *gpSession) Start() error {
 	s.state.frontend.previousIPv4 = configuration.AssignedIPv4
 	s.state.frontend.previousIPv6 = configuration.AssignedIPv6
 	hipReportInterval := s.snapshot.hipReportInterval
-	if s.client.options.TrojanInterval > 0 {
-		hipReportInterval = s.client.options.TrojanInterval
+	if s.profile.trojanInterval > 0 {
+		hipReportInterval = s.profile.trojanInterval
 	}
 	hipRunner, err := newGPHIPRunner(
-		s.client,
-		s.snapshot.serverURL,
-		s.snapshot.authenticatedAddress,
-		s.snapshot.opaqueQuery,
+		s.state.frontend,
+		s.snapshot,
 		configuration.AssignedIPv4,
 		configuration.AssignedIPv6,
-		s.snapshot.clientVersion,
-		reportedGPOS(s.client),
 		hipReportInterval,
 	)
 	if err != nil {
@@ -143,8 +141,8 @@ func (s *gpSession) Start() error {
 		if err == nil {
 			return s.finishStartup()
 		}
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, "ESP did not establish; using GPST: ", err)
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, "ESP did not establish; using GPST: ", err)
 		}
 	}
 	err = s.openGPST()
@@ -175,17 +173,15 @@ func (s *gpSession) startInitialESP(configuration *gpTunnelConfiguration) error 
 	}
 	probe := gpProbe{assigned: assigned, magic: espConfiguration.Magic}
 	channelConfig := espChannelConfig{
-		Dialer:          s.client.options.Dialer,
-		Remote:          espConfiguration.Remote,
-		Keys:            espConfiguration.Keys,
-		MTU:             int(configuration.Configuration.MTU),
-		DPD:             configuration.DPD,
-		Logger:          s.client.options.Logger,
-		BuildProbe:      probe.build,
-		IsProbeResponse: probe.matches,
-		Deliver: func(packetBuffer *buf.Buffer) {
-			s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
-		},
+		Dialer:                       s.profile.network.dialer,
+		Remote:                       espConfiguration.Remote,
+		Keys:                         espConfiguration.Keys,
+		MTU:                          int(configuration.Configuration.MTU),
+		DPD:                          configuration.DPD,
+		Logger:                       s.profile.logger,
+		BuildProbe:                   probe.build,
+		IsProbeResponse:              probe.matches,
+		Deliver:                      s.output.deliver,
 		PreserveKeysOnStartupFailure: true,
 	}
 	started := time.Now()
@@ -319,7 +315,7 @@ func (s *gpSession) publishESP(channel *espChannel) error {
 	s.phase = gpSessionPhaseESP
 	s.ready.Store(true)
 	s.access.Unlock()
-	s.client.setActiveTransport(s, TransportESP)
+	s.output.setTransport(TransportESP)
 	return nil
 }
 
@@ -329,10 +325,10 @@ func (s *gpSession) openGPST() error {
 		return err
 	}
 	closeErr := closeGPTransports(oldESP, oldGPST)
-	if closeErr != nil && s.client.options.Logger != nil {
-		s.client.options.Logger.DebugContext(s.ctx, "Closing previous GlobalProtect transport before GPST: ", closeErr)
+	if closeErr != nil && s.profile.logger != nil {
+		s.profile.logger.DebugContext(s.ctx, "Closing previous GlobalProtect transport before GPST: ", closeErr)
 	}
-	s.client.setActiveTransport(s, "")
+	s.output.setTransport("")
 	s.access.RLock()
 	configuration := s.configuration
 	s.access.RUnlock()
@@ -343,15 +339,14 @@ func (s *gpSession) openGPST() error {
 		configuration.ESP.Keys.destroy()
 	}
 	channel, err := newGPSTChannel(s.ctx, gpstChannelConfig{
-		Client:     s.client,
+		Logger:     s.profile.logger,
+		Network:    s.profile.network,
 		Snapshot:   s.snapshot,
 		TunnelPath: configuration.TunnelPath,
 		MTU:        int(configuration.Configuration.MTU),
 		DPD:        configuration.DPD,
 		Keepalive:  configuration.Keepalive,
-		Deliver: func(packetBuffer *buf.Buffer) {
-			s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
-		},
+		Deliver:    s.output.deliver,
 	})
 	if err != nil {
 		return E.Cause(err, "initialize GlobalProtect GPST channel")
@@ -386,7 +381,7 @@ func (s *gpSession) openGPST() error {
 	s.phase = gpSessionPhaseGPST
 	s.ready.Store(true)
 	s.access.Unlock()
-	s.client.setActiveTransport(s, TransportGPST)
+	s.output.setTransport(TransportGPST)
 	return nil
 }
 
@@ -462,11 +457,11 @@ func (s *gpSession) controlLoop() {
 					s.terminate(transportErr)
 					return
 				}
-				if s.client.options.Logger != nil {
+				if s.profile.logger != nil {
 					if transportErr == nil {
-						s.client.options.Logger.WarnContext(s.ctx, "ESP stopped; switching to GPST")
+						s.profile.logger.WarnContext(s.ctx, "ESP stopped; switching to GPST")
 					} else {
-						s.client.options.Logger.WarnContext(s.ctx, "ESP failed; switching to GPST: ", transportErr)
+						s.profile.logger.WarnContext(s.ctx, "ESP failed; switching to GPST: ", transportErr)
 					}
 				}
 				err := s.openGPST()
@@ -538,10 +533,10 @@ func (s *gpSession) performPeriodicHIP() (time.Duration, error) {
 			return 0, err
 		}
 		closeErr := closeGPTransports(oldESP, oldGPST)
-		if closeErr != nil && s.client.options.Logger != nil {
-			s.client.options.Logger.DebugContext(s.ctx, "Close GPST for periodic GlobalProtect HIP check: ", closeErr)
+		if closeErr != nil && s.profile.logger != nil {
+			s.profile.logger.DebugContext(s.ctx, "Close GPST for periodic GlobalProtect HIP check: ", closeErr)
 		}
-		s.client.setActiveTransport(s, "")
+		s.output.setTransport("")
 	}
 	result, err := runner.Check(s.ctx)
 	if err != nil {
@@ -571,17 +566,6 @@ func (s *gpSession) TunnelConfiguration() TunnelConfiguration {
 		return TunnelConfiguration{}
 	}
 	return cloneTunnelConfiguration(s.configuration.Configuration)
-}
-
-func (s *gpSession) WriteDataPacket(payload []byte) error {
-	return s.WriteDataPackets([][]byte{payload})
-}
-
-func (s *gpSession) WriteDataPackets(payloads [][]byte) error {
-	if len(payloads) == 0 {
-		return nil
-	}
-	return s.WriteDataPacketBuffers(newPacketBuffersFrom(payloads))
 }
 
 func (s *gpSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
@@ -646,7 +630,7 @@ func (s *gpSession) terminate(err error) {
 		s.gpst = nil
 		configuration := s.configuration
 		s.access.Unlock()
-		s.client.stopActiveTransport(s)
+		s.output.stop()
 		closeErr := closeGPTransports(esp, gpst)
 		if configuration != nil && configuration.ESP != nil && configuration.ESP.Keys != nil {
 			configuration.ESP.Keys.destroy()

@@ -16,7 +16,8 @@ import (
 type pulseSession struct {
 	ctx           context.Context
 	cancel        context.CancelFunc
-	client        *Client
+	profile       *clientProfile
+	output        *sessionOutput
 	state         *pulseSessionState
 	access        sync.RWMutex
 	connection    *pulseIFTConnection
@@ -36,14 +37,15 @@ type pulseSession struct {
 	ready         atomic.Bool
 }
 
-func newPulseSession(ctx context.Context, client *Client, state *pulseSessionState) *pulseSession {
+func newPulseSession(ctx context.Context, profile *clientProfile, output *sessionOutput, state *pulseSessionState) *pulseSession {
 	sessionContext, cancel := context.WithCancel(ctx)
 	return &pulseSession{
-		ctx:    sessionContext,
-		cancel: cancel,
-		client: client,
-		state:  state,
-		done:   make(chan error, 1),
+		ctx:     sessionContext,
+		cancel:  cancel,
+		profile: profile,
+		output:  output,
+		state:   state,
+		done:    make(chan error, 1),
 	}
 }
 
@@ -58,8 +60,8 @@ func (s *pulseSession) Start() error {
 		return ErrClientClosed
 	}
 	s.started = true
-	s.access.Unlock()
 	connection, err := s.state.takeLiveConnection(s)
+	s.access.Unlock()
 	if err != nil {
 		s.terminate(err)
 		return err
@@ -71,10 +73,18 @@ func (s *pulseSession) Start() error {
 			return err
 		}
 	}
+	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
+		_ = connection.Close()
+		return ErrClientClosed
+	}
+	s.connection = connection
+	s.access.Unlock()
 	snapshot := s.state.snapshot()
 	configuration, err := readPulseConfiguration(
 		s.ctx,
-		s.client,
+		s.profile,
 		connection,
 		snapshot.acceptedAddress,
 		snapshot.authenticationExpires,
@@ -82,23 +92,20 @@ func (s *pulseSession) Start() error {
 	)
 	clear(snapshot.cookie)
 	if err != nil {
-		_ = connection.Close()
 		s.terminate(err)
 		return err
 	}
 	s.access.Lock()
 	if s.closed {
 		s.access.Unlock()
-		_ = connection.Close()
 		destroyPulseConfiguration(configuration)
 		return ErrClientClosed
 	}
-	s.connection = connection
 	s.configuration = configuration
 	s.ready.Store(true)
 	s.waitGroup.Add(1)
 	s.access.Unlock()
-	s.client.setActiveTransport(s, TransportIFT)
+	s.output.setTransport(TransportIFT)
 	go s.readLoop(connection)
 	s.launchESP()
 	return nil
@@ -155,8 +162,8 @@ func (s *pulseSession) readLoop(connection *pulseIFTConnection) {
 		}
 		if frame.vendor != pulseVendorJuniper {
 			frame.packetBuffer.Release()
-			if s.client.options.Logger != nil {
-				s.client.options.Logger.DebugContext(s.ctx, "Ignoring Pulse tunnel frame from unknown vendor: ", frame.vendor)
+			if s.profile.logger != nil {
+				s.profile.logger.DebugContext(s.ctx, "Ignoring Pulse tunnel frame from unknown vendor: ", frame.vendor)
 			}
 			continue
 		}
@@ -165,24 +172,24 @@ func (s *pulseSession) readLoop(connection *pulseIFTConnection) {
 			version := pulsePacketVersion(frame.packetBuffer.Bytes())
 			if version != 4 && version != 6 {
 				frame.packetBuffer.Release()
-				if s.client.options.Logger != nil {
-					s.client.options.Logger.DebugContext(s.ctx, "Ignoring Pulse data frame with unknown IP version")
+				if s.profile.logger != nil {
+					s.profile.logger.DebugContext(s.ctx, "Ignoring Pulse data frame with unknown IP version")
 				}
 				continue
 			}
 			if !pulseConfigurationAllowsIPVersion(configuration, version) {
 				frame.packetBuffer.Release()
-				if s.client.options.Logger != nil {
-					s.client.options.Logger.WarnContext(s.ctx, "Ignoring Pulse data frame for an unassigned IP family")
+				if s.profile.logger != nil {
+					s.profile.logger.WarnContext(s.ctx, "Ignoring Pulse data frame for an unassigned IP family")
 				}
 				continue
 			}
-			s.client.pushIncomingDataPacketContext(s.ctx, frame.packetBuffer)
+			s.output.deliver(s.ctx, frame.packetBuffer)
 		case 1:
 			if !pulseESPConfigurationFrameValid(frame.packetBuffer.Bytes()) {
 				frame.packetBuffer.Release()
-				if s.client.options.Logger != nil {
-					s.client.options.Logger.DebugContext(s.ctx, "Ignoring Pulse ESP rekey frame with an invalid fixed header")
+				if s.profile.logger != nil {
+					s.profile.logger.DebugContext(s.ctx, "Ignoring Pulse ESP rekey frame with an invalid fixed header")
 				}
 				continue
 			}
@@ -190,8 +197,8 @@ func (s *pulseSession) readLoop(connection *pulseIFTConnection) {
 			frame.packetBuffer.Release()
 			if err != nil {
 				s.suppressESP()
-				if s.client.options.Logger != nil {
-					s.client.options.Logger.WarnContext(s.ctx, "ESP rekey failed; continuing over IF-T/TLS: ", err)
+				if s.profile.logger != nil {
+					s.profile.logger.WarnContext(s.ctx, "ESP rekey failed; continuing over IF-T/TLS: ", err)
 				}
 			}
 		case 0x93:
@@ -201,21 +208,21 @@ func (s *pulseSession) readLoop(connection *pulseIFTConnection) {
 			return
 		case 0x96:
 			frame.packetBuffer.Release()
-			if s.client.options.Logger != nil {
-				s.client.options.Logger.DebugContext(s.ctx, "Received Pulse license information")
+			if s.profile.logger != nil {
+				s.profile.logger.DebugContext(s.ctx, "Received Pulse license information")
 			}
 			s.triggerESPProbe()
 		default:
 			frame.packetBuffer.Release()
-			if s.client.options.Logger != nil {
-				s.client.options.Logger.DebugContext(s.ctx, "Ignoring unknown Pulse tunnel frame type: ", frame.frameType)
+			if s.profile.logger != nil {
+				s.profile.logger.DebugContext(s.ctx, "Ignoring unknown Pulse tunnel frame type: ", frame.frameType)
 			}
 		}
 	}
 }
 
 func (s *pulseSession) handleESPRekey(payload []byte) error {
-	if s.client.options.NoUDP {
+	if s.profile.noUDP {
 		return nil
 	}
 	s.access.RLock()
@@ -304,17 +311,6 @@ func (s *pulseSession) Done() <-chan error {
 	return s.done
 }
 
-func (s *pulseSession) WriteDataPacket(payload []byte) error {
-	return s.WriteDataPackets([][]byte{payload})
-}
-
-func (s *pulseSession) WriteDataPackets(payloads [][]byte) error {
-	if len(payloads) == 0 {
-		return nil
-	}
-	return s.WriteDataPacketBuffers(newPacketBuffersFrom(payloads))
-}
-
 func (s *pulseSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
 	defer buf.ReleaseMulti(packetBuffers)
 	s.access.RLock()
@@ -383,10 +379,10 @@ func (s *pulseSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error
 			}
 			packetBuffers[index].Release()
 			packetBuffers[index] = fallbackPacketBuffer
-			if s.client.options.Logger != nil {
-				s.client.options.Logger.WarnContext(s.ctx, "ESP write failed; retrying over IF-T/TLS: ", err)
+			if s.profile.logger != nil {
+				s.profile.logger.WarnContext(s.ctx, "ESP write failed; retrying over IF-T/TLS: ", err)
 			}
-			s.client.setActiveTransport(s, TransportIFT)
+			s.output.setTransport(TransportIFT)
 		}
 		packetBuffers[index] = requirePacketBufferCapacity(packetBuffers[index], pulseIFTHeaderSize, 0)
 		pendingPacketBuffers = append(pendingPacketBuffers, packetBuffers[index])
@@ -407,7 +403,7 @@ func (s *pulseSession) Close() error {
 		connection := s.connection
 		terminalErr := s.terminalErr
 		s.access.RUnlock()
-		if connection != nil && terminalErr == nil {
+		if connection != nil && terminalErr == nil && s.ready.Load() {
 			err := connection.writeFrame(pulseVendorJuniper, 0x89, nil)
 			if err == nil {
 				s.state.recordGracefulBye()
@@ -458,7 +454,7 @@ func (s *pulseSession) terminate(err error) {
 		configuration := s.configuration
 		s.configuration = nil
 		s.access.Unlock()
-		s.client.stopActiveTransport(s)
+		s.output.stop()
 		if esp != nil {
 			espCloseErr := esp.Close()
 			if espCloseErr != nil && !E.IsClosed(espCloseErr) {
@@ -505,7 +501,7 @@ func (s *pulseSession) terminate(err error) {
 
 func (s *pulseSession) launchESP() {
 	s.access.Lock()
-	if s.closed || s.configuration == nil || s.configuration.esp == nil || s.espSuppressed || s.client.options.NoUDP {
+	if s.closed || s.configuration == nil || s.configuration.esp == nil || s.espSuppressed || s.profile.noUDP {
 		s.access.Unlock()
 		return
 	}
@@ -526,8 +522,8 @@ func (s *pulseSession) startESP() {
 	espConfiguration := s.configuration.esp
 	retryInterval := espConfiguration.fallback
 	dpdInterval := espConfiguration.fallback
-	if s.client.options.DPDInterval > 0 {
-		dpdInterval = s.client.options.DPDInterval
+	if s.profile.dpdInterval > 0 {
+		dpdInterval = s.profile.dpdInterval
 	}
 	keys := s.espKeys
 	if keys == nil {
@@ -535,8 +531,8 @@ func (s *pulseSession) startESP() {
 		keys, err = newESPKeySet(espConfiguration.keyConfiguration)
 		if err != nil {
 			s.access.Unlock()
-			if s.client.options.Logger != nil {
-				s.client.options.Logger.WarnContext(s.ctx, "Unable to initialize Pulse ESP keys; using IF-T/TLS: ", err)
+			if s.profile.logger != nil {
+				s.profile.logger.WarnContext(s.ctx, "Unable to initialize Pulse ESP keys; using IF-T/TLS: ", err)
 			}
 			return
 		}
@@ -546,27 +542,27 @@ func (s *pulseSession) startESP() {
 	generation := s.espGeneration
 	probe := pulseESPProbe{}
 	channel, err := newESPChannel(s.ctx, espChannelConfig{
-		Dialer:                s.client.options.Dialer,
+		Dialer:                s.profile.network.dialer,
 		Remote:                espConfiguration.remote,
 		Keys:                  keys,
 		MTU:                   int(s.configuration.configuration.MTU),
 		DPD:                   dpdInterval,
-		Logger:                s.client.options.Logger,
+		Logger:                s.profile.logger,
 		BuildProbe:            probe.build,
 		IsProbeResponse:       probe.matches,
 		ProbeNextHeader:       espConfiguration.probeNextHeader,
 		AcceptLZO:             true,
 		PreserveKeysOnFailure: true,
-		Deliver: func(packetBuffer *buf.Buffer) {
-			s.deliverESP(generation, packetBuffer)
+		Deliver: func(ctx context.Context, packetBuffer *buf.Buffer) {
+			s.deliverESP(ctx, generation, packetBuffer)
 		},
 	})
 	if err != nil {
 		s.espKeys = nil
 		s.access.Unlock()
 		keys.destroy()
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, "Unable to initialize Pulse ESP channel; using IF-T/TLS: ", err)
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, "Unable to initialize Pulse ESP channel; using IF-T/TLS: ", err)
 		}
 		return
 	}
@@ -644,10 +640,10 @@ func (s *pulseSession) monitorEstablishedESP(channel *espChannel, generation uin
 		s.access.RUnlock()
 		return
 	}
-	s.client.setActiveTransport(s, TransportESP)
+	s.output.setTransport(TransportESP)
 	s.access.RUnlock()
-	if s.client.options.Logger != nil {
-		s.client.options.Logger.InfoContext(s.ctx, "ESP channel established")
+	if s.profile.logger != nil {
+		s.profile.logger.InfoContext(s.ctx, "ESP channel established")
 	}
 	select {
 	case <-s.ctx.Done():
@@ -674,10 +670,10 @@ func (s *pulseSession) finishESPAttempt(
 	s.esp = nil
 	s.espGeneration++
 	s.access.Unlock()
-	s.client.setActiveTransport(s, TransportIFT)
+	s.output.setTransport(TransportIFT)
 	_ = channel.Close()
-	if err != nil && s.client.options.Logger != nil {
-		s.client.options.Logger.WarnContext(s.ctx, "ESP stopped; using IF-T/TLS until retry: ", err)
+	if err != nil && s.profile.logger != nil {
+		s.profile.logger.WarnContext(s.ctx, "ESP stopped; using IF-T/TLS until retry: ", err)
 	}
 	retryTimer := time.NewTimer(retryInterval)
 	select {
@@ -711,8 +707,8 @@ func (s *pulseSession) triggerESPProbe() {
 		return
 	}
 	err := channel.SendProbe()
-	if err != nil && s.client.options.Logger != nil {
-		s.client.options.Logger.DebugContext(s.ctx, "ESP re-probe failed: ", err)
+	if err != nil && s.profile.logger != nil {
+		s.profile.logger.DebugContext(s.ctx, "ESP re-probe failed: ", err)
 	}
 }
 
@@ -730,11 +726,11 @@ func (s *pulseSession) suppressESP() {
 	s.espSuppressed = true
 	destroyPulseESPConfiguration(s.configuration.esp)
 	s.access.Unlock()
-	s.client.setActiveTransport(s, TransportIFT)
+	s.output.setTransport(TransportIFT)
 	if channel != nil {
 		err := channel.Close()
-		if err != nil && !E.IsClosedOrCanceled(err) && s.client.options.Logger != nil {
-			s.client.options.Logger.DebugContext(s.ctx, "Unable to close suppressed Pulse ESP channel: ", err)
+		if err != nil && !E.IsClosedOrCanceled(err) && s.profile.logger != nil {
+			s.profile.logger.DebugContext(s.ctx, "Unable to close suppressed Pulse ESP channel: ", err)
 		}
 	}
 	if keys != nil {
@@ -742,7 +738,7 @@ func (s *pulseSession) suppressESP() {
 	}
 }
 
-func (s *pulseSession) deliverESP(generation uint64, packetBuffer *buf.Buffer) {
+func (s *pulseSession) deliverESP(ctx context.Context, generation uint64, packetBuffer *buf.Buffer) {
 	if packetBuffer.IsEmpty() {
 		packetBuffer.Release()
 		return
@@ -755,12 +751,12 @@ func (s *pulseSession) deliverESP(generation uint64, packetBuffer *buf.Buffer) {
 	s.access.RUnlock()
 	if !allowed {
 		packetBuffer.Release()
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, "Ignoring Pulse ESP packet for an unavailable IP family")
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, "Ignoring Pulse ESP packet for an unavailable IP family")
 		}
 		return
 	}
-	s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
+	s.output.deliver(ctx, packetBuffer)
 }
 
 func pulseESPAllowsIPVersion(configuration *pulseESPConfiguration, version byte) bool {

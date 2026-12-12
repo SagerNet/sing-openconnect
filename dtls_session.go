@@ -16,7 +16,7 @@ type anyConnectDTLSChannel struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	negotiation     cstpDTLSNegotiation
-	deliver         func(*buf.Buffer)
+	deliver         func(context.Context, *buf.Buffer)
 	done            chan error
 	doneOnce        sync.Once
 	access          sync.RWMutex
@@ -37,7 +37,7 @@ type anyConnectDTLSChannel struct {
 func newAnyConnectDTLS(
 	ctx context.Context,
 	negotiation cstpDTLSNegotiation,
-	deliver func(*buf.Buffer),
+	deliver func(context.Context, *buf.Buffer),
 ) *anyConnectDTLSChannel {
 	channelCtx, cancel := context.WithCancel(ctx)
 	return &anyConnectDTLSChannel{
@@ -204,7 +204,7 @@ func (c *anyConnectDTLSChannel) readLoop() {
 		case cstpPacketData:
 			packetBuffer.Advance(1)
 			if c.deliver != nil {
-				c.deliver(packetBuffer)
+				c.deliver(c.ctx, packetBuffer)
 			} else {
 				packetBuffer.Release()
 			}
@@ -232,7 +232,7 @@ func (c *anyConnectDTLSChannel) readLoop() {
 				continue
 			}
 			if c.deliver != nil {
-				c.deliver(decompressedPacket)
+				c.deliver(c.ctx, decompressedPacket)
 			} else {
 				decompressedPacket.Release()
 			}

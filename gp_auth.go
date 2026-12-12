@@ -4,19 +4,16 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 
 	"golang.org/x/net/publicsuffix"
 )
@@ -50,17 +47,16 @@ const (
 )
 
 type gpFrontend struct {
-	client               *Client
-	authenticationClient *http.Client
-	localHostname        string
-	previousIPv4         netip.Addr
-	previousIPv6         netip.Addr
+	hip          *HIPOptions
+	profile      *clientProfile
+	previousIPv4 netip.Addr
+	previousIPv6 netip.Addr
 }
 
 type gpAuthentication struct {
 	access                       sync.Mutex
 	frontend                     *gpFrontend
-	initializationErr            error
+	httpClient                   *http.Client
 	stage                        gpAuthenticationStage
 	currentInterface             gpInterface
 	automaticInterface           bool
@@ -78,7 +74,7 @@ type gpAuthentication struct {
 	authenticatedAddress         netip.Addr
 	previousIPv4                 netip.Addr
 	previousIPv6                 netip.Addr
-	tokenGenerator               *softwareTokenGenerator
+	attempt                      *authenticationAttempt
 	requests                     int
 	closed                       bool
 	advancing                    bool
@@ -119,6 +115,7 @@ type gpSessionState struct {
 	frontend             *gpFrontend
 	serverURL            *url.URL
 	authenticatedAddress netip.Addr
+	jar                  http.CookieJar
 	opaqueQuery          string
 	hipReportInterval    time.Duration
 	clientVersion        string
@@ -131,6 +128,7 @@ type gpSessionState struct {
 type gpSessionSnapshot struct {
 	serverURL            *url.URL
 	authenticatedAddress netip.Addr
+	jar                  http.CookieJar
 	opaqueQuery          string
 	hipReportInterval    time.Duration
 	clientVersion        string
@@ -138,74 +136,47 @@ type gpSessionSnapshot struct {
 	previousIPv6         netip.Addr
 }
 
-func init() {
-	registerFlavorFrontend(FlavorGP, func(client *Client) (flavorFrontend, error) {
-		return newGPFrontend(client)
-	})
-}
-
-func newGPFrontend(client *Client) (*gpFrontend, error) {
-	if client.options.ReportedOS == "" {
-		client.options.ReportedOS = defaultReportedOS()
+func (f *gpFrontend) BeginAuthentication(attempt *authenticationAttempt) authContinuation {
+	f.profile.network.httpTransport.CloseIdleConnections()
+	serverURL := cloneGPURL(f.profile.serverURL)
+	currentInterface, automaticInterface, alternateSecret, err := parseGPServerTarget(serverURL)
+	if err != nil {
+		return &completedAuthentication{err: err}
 	}
-	switch client.options.ReportedOS {
-	case "linux", "linux-64", "win", "mac-intel", "android", "apple-ios":
-	default:
-		return nil, E.New("unsupported GlobalProtect reported OS: ", client.options.ReportedOS)
+	serverURL.Path = ""
+	serverURL.RawPath = ""
+	serverURL.RawQuery = ""
+	serverURL.Fragment = ""
+	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	if err != nil {
+		return &completedAuthentication{err: E.Cause(err, "create GlobalProtect authentication cookie jar")}
 	}
-	authenticationClient := &http.Client{
-		Transport: client.wrapHTTPTransport(client.httpTransport),
-		Jar:       client.httpClient.Jar,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	if attempt.cookie != "" {
+		return &completedAuthentication{session: &gpSessionState{
+			frontend:      f,
+			serverURL:     serverURL,
+			jar:           jar,
+			opaqueQuery:   attempt.cookie,
+			clientVersion: gpDefaultClientVersion,
+			previousIPv4:  f.previousIPv4,
+			previousIPv6:  f.previousIPv6,
+		}}
 	}
-	return &gpFrontend{
-		client:               client,
-		authenticationClient: authenticationClient,
-		localHostname:        client.options.LocalHostname,
-	}, nil
-}
-
-func (f *gpFrontend) BeginAuthentication() authContinuation {
-	f.client.httpTransport.CloseIdleConnections()
-	serverURL := cloneGPURL(f.client.serverURL)
-	currentInterface, automaticInterface, alternateSecret, parseErr := parseGPServerTarget(serverURL)
-	if parseErr == nil {
-		serverURL.Path = ""
-		serverURL.RawPath = ""
-		serverURL.RawQuery = ""
-		serverURL.Fragment = ""
-		directCookie := f.client.takeDirectCookie()
-		if directCookie != "" {
-			return &completedAuthentication{session: &gpSessionState{
-				frontend:      f,
-				serverURL:     serverURL,
-				opaqueQuery:   directCookie,
-				clientVersion: gpDefaultClientVersion,
-				previousIPv4:  f.previousIPv4,
-				previousIPv6:  f.previousIPv6,
-			}}
-		}
-		parseErr = f.resetAuthenticationJar()
-	}
-	previousIPv4 := f.previousIPv4
-	previousIPv6 := f.previousIPv6
 	return &gpAuthentication{
 		frontend:           f,
-		initializationErr:  parseErr,
+		httpClient:         f.profile.network.newHTTPClient(f.profile.network.httpTransport, jar),
 		stage:              gpAuthenticationPrelogin,
 		currentInterface:   currentInterface,
 		automaticInterface: automaticInterface,
 		currentURL:         serverURL,
 		alternateSecret:    alternateSecret,
-		previousIPv4:       previousIPv4,
-		previousIPv6:       previousIPv6,
-		tokenGenerator:     newSoftwareTokenGenerator(f.client.options.Token),
+		previousIPv4:       f.previousIPv4,
+		previousIPv6:       f.previousIPv6,
+		attempt:            attempt,
 	}
 }
 
-func (f *gpFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession) (clientSession, error) {
+func (f *gpFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession, output *sessionOutput) (clientSession, error) {
 	session, loaded := obtained.(*gpSessionState)
 	if !loaded || session == nil {
 		return nil, E.Extend(ErrProtocolNotSupported, "invalid GlobalProtect obtained session")
@@ -214,20 +185,17 @@ func (f *gpFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession
 	if session.frontend != f || snapshot.serverURL == nil || snapshot.opaqueQuery == "" {
 		return nil, ErrSessionRejected
 	}
-	return newGPSession(ctx, f.client, session, snapshot), nil
+	return newGPSession(ctx, f.profile, output, session, snapshot), nil
 }
 
-func (f *gpFrontend) resetAuthenticationJar() error {
+func (a *gpAuthentication) resetEndpoint() error {
 	authenticationJar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	if err != nil {
 		return E.Cause(err, "create GlobalProtect authentication cookie jar")
 	}
-	f.authenticationClient.Jar = authenticationJar
-	f.client.httpClient.Jar = authenticationJar
-	return nil
-}
-
-func (a *gpAuthentication) Done() <-chan error {
+	a.httpClient.Jar = authenticationJar
+	a.frontend.profile.network.httpTransport.CloseIdleConnections()
+	a.authenticatedAddress = netip.Addr{}
 	return nil
 }
 
@@ -255,11 +223,6 @@ func (a *gpAuthentication) Advance(
 	if a.closed {
 		a.access.Unlock()
 		return nil, nil, ErrAuthChallengeCanceled
-	}
-	if a.initializationErr != nil {
-		initializationErr := a.initializationErr
-		a.access.Unlock()
-		return nil, nil, initializationErr
 	}
 	if a.advancing {
 		a.access.Unlock()
@@ -308,9 +271,9 @@ func (a *gpAuthentication) advancePrelogin(ctx context.Context) (obtainedSession
 	}
 	preloginURL := cloneGPURL(a.currentURL)
 	preloginURL.Path = "/" + interfacePath + "/prelogin.esp"
-	preloginURL.RawQuery = "tmp=tmp&clientVer=4100&clientos=" + encodeGPFormComponent(reportedGPOS(a.frontend.client))
+	preloginURL.RawQuery = "tmp=tmp&clientVer=4100&clientos=" + encodeGPFormComponent(reportedGPOS(a.frontend.profile))
 	var form []gpFormParameter
-	if !a.frontend.client.options.ExternalAuthDisabled {
+	if !a.frontend.profile.externalAuthDisabled {
 		form = []gpFormParameter{{name: "cas-support", value: "yes"}}
 	}
 	httpResponse, err := a.doAuthenticationRequest(ctx, preloginURL, form, true)
@@ -339,7 +302,7 @@ func (a *gpAuthentication) advancePrelogin(ctx context.Context) (obtainedSession
 	a.region = prelogin.region
 	a.currentForm = a.buildLoginForm(prelogin)
 	if prelogin.samlMethod != "" || prelogin.samlRequest != "" {
-		if a.frontend.client.options.ExternalAuthDisabled {
+		if a.frontend.profile.externalAuthDisabled {
 			return nil, nil, markTerminal(E.Extend(ErrProtocolNotSupported, "gateway requested disabled external authentication"))
 		}
 		if prelogin.samlMethod == "" || prelogin.samlRequest == "" {
@@ -465,7 +428,7 @@ func (a *gpAuthentication) processPortalLogin(
 }
 
 func (a *gpAuthentication) processGatewayLogin(responseBody []byte) (obtainedSession, *authenticationRequest, error) {
-	opaqueQuery, challenge, err := parseGPLoginResponse(responseBody, a.frontend.localHostname)
+	opaqueQuery, challenge, err := parseGPLoginResponse(responseBody, a.frontend.profile.localHostname)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -488,6 +451,7 @@ func (a *gpAuthentication) processGatewayLogin(responseBody []byte) (obtainedSes
 		frontend:             a.frontend,
 		serverURL:            cloneGPURL(a.currentURL),
 		authenticatedAddress: a.authenticatedAddress,
+		jar:                  a.httpClient.Jar,
 		opaqueQuery:          opaqueQuery,
 		hipReportInterval:    a.hipReportInterval,
 		clientVersion:        clientVersion,
@@ -508,7 +472,7 @@ func (a *gpAuthentication) handleRejectedLogin(
 	a.currentForm.clearPassword = a.currentForm.secretKind == AuthFormFieldPassword && !a.currentForm.challenge
 	if a.blindGatewayLogin {
 		a.blindGatewayLogin = false
-		a.frontend.client.clearStableCredentials(authCachePassword)
+		a.attempt.rejectPassword()
 		a.stage = gpAuthenticationPrelogin
 		return a.advancePrelogin(ctx)
 	}
@@ -520,15 +484,15 @@ func (a *gpAuthentication) selectConfiguredGateway(ctx context.Context) (obtaine
 	if len(a.gatewayChoices) == 1 {
 		return a.selectGateway(ctx, a.gatewayChoices[0])
 	}
-	configuredGroup := a.stableCredential(authCacheAuthGroup)
+	configuredGroup := a.attempt.group()
 	for _, gateway := range a.gatewayChoices {
 		if configuredGroup == gateway.name || configuredGroup == gateway.label || configuredGroup == gateway.formValue {
-			a.frontend.client.storeStableCredential(authCacheAuthGroup, gateway.formValue)
+			a.attempt.selectGroup(gateway.formValue)
 			return a.selectGateway(ctx, gateway)
 		}
 	}
 	if configuredGroup != "" {
-		a.frontend.client.clearStableCredentials(authCacheAuthGroup)
+		a.attempt.selectGroup("")
 	}
 	a.stage = gpAuthenticationAwaitGateway
 	options := make([]AuthFormChoice, 0, len(a.gatewayChoices))
@@ -582,12 +546,10 @@ func (a *gpAuthentication) selectGateway(
 		return nil, nil, E.New("portal returned a gateway endpoint with an unsupported path, query, or fragment: ", gateway.name)
 	}
 	if !equalGPEndpoint(a.currentURL, gatewayURL) {
-		err = a.frontend.resetAuthenticationJar()
+		err = a.resetEndpoint()
 		if err != nil {
 			return nil, nil, err
 		}
-		a.frontend.client.httpTransport.CloseIdleConnections()
-		a.authenticatedAddress = netip.Addr{}
 	}
 	a.currentURL = gatewayURL
 	a.currentInterface = gpInterfaceGateway
@@ -616,7 +578,7 @@ func (a *gpAuthentication) buildLoginForm(prelogin gpPreloginForm) gpLoginForm {
 		secretLabel = "Password"
 	}
 	secretKind := AuthFormFieldPassword
-	if a.alternateSecret == "" && prelogin.passwordLabel != "" && prelogin.passwordLabel != "Password" && a.tokenGenerator.CanGenerate(message) {
+	if a.alternateSecret == "" && prelogin.passwordLabel != "" && prelogin.passwordLabel != "Password" && a.attempt.token.CanGenerate(message) {
 		secretKind = authFormFieldToken
 	}
 	return gpLoginForm{
@@ -675,7 +637,7 @@ func (a *gpAuthentication) buildLoginRequest() *authenticationRequest {
 	if secretKind == authFormFieldToken {
 		tokenMessage := a.currentForm.message
 		request.Fields[1].Automatic = func(ctx context.Context) (string, error) {
-			token, err := a.tokenGenerator.Generate(ctx, tokenMessage)
+			token, err := a.attempt.token.Generate(ctx, tokenMessage)
 			if err != nil {
 				return "", markTerminal(E.Cause(err, "generate GlobalProtect software token"))
 			}
@@ -687,7 +649,7 @@ func (a *gpAuthentication) buildLoginRequest() *authenticationRequest {
 
 func (a *gpAuthentication) buildLoginValues() []gpFormParameter {
 	ipv6Support := "yes"
-	if a.frontend.client.options.IPv6Disabled {
+	if a.frontend.profile.ipv6Disabled {
 		ipv6Support = "no"
 	}
 	values := []gpFormParameter{
@@ -698,10 +660,10 @@ func (a *gpAuthentication) buildLoginValues() []gpFormParameter {
 		{name: "prot", value: "https:"},
 		{name: "internal", value: "no"},
 		{name: "ipv6-support", value: ipv6Support},
-		{name: "clientos", value: reportedGPOS(a.frontend.client)},
-		{name: "os-version", value: a.frontend.client.options.ReportedOS},
+		{name: "clientos", value: reportedGPOS(a.frontend.profile)},
+		{name: "os-version", value: a.frontend.profile.reportedOS},
 		{name: "server", value: a.currentURL.Hostname()},
-		{name: "computer", value: a.frontend.localHostname},
+		{name: "computer", value: a.frontend.profile.localHostname},
 	}
 	if a.portalUserAuthCookie != "" {
 		values = append(values, gpFormParameter{name: "portal-userauthcookie", value: a.portalUserAuthCookie})
@@ -712,7 +674,7 @@ func (a *gpAuthentication) buildLoginValues() []gpFormParameter {
 	if a.previousIPv4.IsValid() {
 		values = append(values, gpFormParameter{name: "preferred-ip", value: a.previousIPv4.String()})
 	}
-	if !a.frontend.client.options.IPv6Disabled && a.previousIPv6.IsValid() {
+	if !a.frontend.profile.ipv6Disabled && a.previousIPv6.IsValid() {
 		values = append(values, gpFormParameter{name: "preferred-ipv6", value: a.previousIPv6.String()})
 	}
 	if a.currentForm.inputString != "" {
@@ -737,7 +699,7 @@ func (a *gpAuthentication) applyChallenge(challenge gpChallenge) {
 	a.currentForm.inputString = challenge.inputString
 	a.currentForm.challenge = true
 	a.currentForm.clearPassword = false
-	if previousSecretKind == AuthFormFieldPassword && a.tokenGenerator.CanGenerate(challenge.message) {
+	if previousSecretKind == AuthFormFieldPassword && a.attempt.token.CanGenerate(challenge.message) {
 		a.currentForm.secretKind = authFormFieldToken
 	} else {
 		a.currentForm.secretKind = AuthFormFieldPassword
@@ -778,18 +740,18 @@ func (a *gpAuthentication) doAuthenticationRequest(
 		request.Header.Set("Accept-Encoding", "identity")
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		userAgent := gpUserAgent
-		if a.frontend.client.options.UserAgent != "" {
-			userAgent = a.frontend.client.options.UserAgent
+		if a.frontend.profile.userAgent != "" {
+			userAgent = a.frontend.profile.userAgent
 		}
 		request.Header.Set("User-Agent", userAgent)
 		var authenticatedAddress netip.Addr
 		trace := &httptrace.ClientTrace{
 			GotConn: func(info httptrace.GotConnInfo) {
-				authenticatedAddress = a.frontend.client.connectionPeerAddress(info.Conn)
+				authenticatedAddress = a.frontend.profile.network.connectionPeerAddress(info.Conn)
 			},
 		}
 		request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
-		response, err := a.frontend.authenticationClient.Do(request)
+		response, err := a.httpClient.Do(request)
 		if err != nil {
 			requestErr := E.Cause(err, "send GlobalProtect authentication request")
 			if response != nil && response.Body != nil {
@@ -833,12 +795,10 @@ func (a *gpAuthentication) doAuthenticationRequest(
 			return gpHTTPResponse{}, markTerminal(err)
 		}
 		if !equalGPEndpoint(currentURL, location) {
-			err = a.frontend.resetAuthenticationJar()
+			err = a.resetEndpoint()
 			if err != nil {
 				return gpHTTPResponse{}, markTerminal(err)
 			}
-			a.frontend.client.httpTransport.CloseIdleConnections()
-			a.authenticatedAddress = netip.Addr{}
 		}
 		currentURL = location
 	}
@@ -855,19 +815,13 @@ func (a *gpAuthentication) recordHTTPResponse(response gpHTTPResponse) {
 	}
 }
 
-func (a *gpAuthentication) stableCredential(key string) string {
-	a.frontend.client.authChallengeAccess.Lock()
-	value := a.frontend.client.stableCredentials[key]
-	a.frontend.client.authChallengeAccess.Unlock()
-	return value
-}
-
 func (s *gpSessionState) snapshot() gpSessionSnapshot {
 	s.access.RLock()
 	defer s.access.RUnlock()
 	return gpSessionSnapshot{
 		serverURL:            cloneGPURL(s.serverURL),
 		authenticatedAddress: s.authenticatedAddress,
+		jar:                  s.jar,
 		opaqueQuery:          s.opaqueQuery,
 		hipReportInterval:    s.hipReportInterval,
 		clientVersion:        s.clientVersion,
@@ -886,6 +840,7 @@ func (s *gpSessionState) Close() error {
 		}
 		s.access.Lock()
 		s.opaqueQuery = ""
+		s.jar = nil
 		s.access.Unlock()
 	})
 	return s.closeErr
@@ -897,33 +852,12 @@ func (f *gpFrontend) logout(ctx context.Context, snapshot gpSessionSnapshot) err
 	logoutURL.Path = "/ssl-vpn/logout.esp"
 	logoutURL.RawPath = ""
 	logoutURL.RawQuery = ""
-	f.client.httpTransport.CloseIdleConnections()
-	transport := f.client.httpTransport.Clone()
+	f.profile.network.httpTransport.CloseIdleConnections()
+	logoutClient, transport, err := f.profile.network.newPinnedHTTPClient(logoutURL, &pinnedPeer{address: snapshot.authenticatedAddress}, snapshot.jar, "GlobalProtect")
+	if err != nil {
+		return err
+	}
 	defer transport.CloseIdleConnections()
-	gatewayHostname := logoutURL.Hostname()
-	gatewayPort := effectiveGPPort(logoutURL)
-	transport.DialContext = func(dialContext context.Context, network string, address string) (net.Conn, error) {
-		destinationHostname, destinationPort, splitErr := net.SplitHostPort(address)
-		if splitErr != nil {
-			return nil, E.Cause(splitErr, "parse GlobalProtect logout destination")
-		}
-		if !strings.EqualFold(destinationHostname, gatewayHostname) || destinationPort != gatewayPort {
-			return nil, E.New("logout attempted to dial outside the authenticated gateway endpoint")
-		}
-		parsedPort, parseErr := strconv.ParseUint(destinationPort, 10, 16)
-		if parseErr != nil || parsedPort == 0 {
-			return nil, E.New("logout attempted to dial an invalid gateway port")
-		}
-		destination := M.ParseSocksaddrHostPort(peerDestinationHost(snapshot.authenticatedAddress, gatewayHostname), uint16(parsedPort))
-		return f.client.options.Dialer.DialContext(dialContext, network, destination)
-	}
-	logoutClient := &http.Client{
-		Transport: f.client.wrapHTTPTransport(transport),
-		Jar:       f.authenticationClient.Jar,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, logoutURL.String(), strings.NewReader(snapshot.opaqueQuery))
 	if err != nil {
 		return E.Cause(err, "create GlobalProtect logout request")
@@ -932,8 +866,8 @@ func (f *gpFrontend) logout(ctx context.Context, snapshot gpSessionSnapshot) err
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	userAgent := gpUserAgent
-	if f.client.options.UserAgent != "" {
-		userAgent = f.client.options.UserAgent
+	if f.profile.userAgent != "" {
+		userAgent = f.profile.userAgent
 	}
 	request.Header.Set("User-Agent", userAgent)
 	response, err := logoutClient.Do(request)
@@ -991,8 +925,8 @@ func parseGPServerTarget(serverURL *url.URL) (gpInterface, bool, string, error) 
 	}
 }
 
-func reportedGPOS(client *Client) string {
-	switch client.options.ReportedOS {
+func reportedGPOS(profile *clientProfile) string {
+	switch profile.reportedOS {
 	case "mac-intel":
 		return "Mac"
 	case "apple-ios":

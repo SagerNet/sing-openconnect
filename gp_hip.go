@@ -20,7 +20,6 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 )
 
 const (
@@ -30,7 +29,11 @@ const (
 )
 
 type gpHIPRunner struct {
-	client               *Client
+	network              *clientNetwork
+	jar                  http.CookieJar
+	wrapperPath          string
+	localHostname        string
+	userAgent            string
 	checkURL             *url.URL
 	reportURL            *url.URL
 	authenticatedAddress netip.Addr
@@ -110,19 +113,13 @@ type gpHIPBoundedBuffer struct {
 }
 
 func newGPHIPRunner(
-	client *Client,
-	serverURL *url.URL,
-	authenticatedAddress netip.Addr,
-	opaqueCookie string,
+	frontend *gpFrontend,
+	snapshot gpSessionSnapshot,
 	assignedIPv4 netip.Addr,
 	assignedIPv6 netip.Addr,
-	appVersion string,
-	reportedGPOS string,
 	interval time.Duration,
 ) (*gpHIPRunner, error) {
-	if client == nil || client.httpClient == nil || client.httpTransport == nil {
-		return nil, markTerminal(E.New("HIP requires an initialized client"))
-	}
+	serverURL := snapshot.serverURL
 	if serverURL == nil || serverURL.Scheme != "https" || serverURL.Hostname() == "" || serverURL.User != nil || serverURL.Opaque != "" {
 		return nil, markTerminal(E.New("HIP server must be an HTTPS host URL"))
 	}
@@ -133,7 +130,7 @@ func newGPHIPRunner(
 			return nil, markTerminal(E.New("HIP server has an invalid port"))
 		}
 	}
-	if opaqueCookie == "" {
+	if snapshot.opaqueQuery == "" {
 		return nil, markTerminal(E.New("HIP requires an authentication cookie"))
 	}
 	assignedIPv4 = assignedIPv4.Unmap()
@@ -147,10 +144,7 @@ func newGPHIPRunner(
 	if !assignedIPv4.IsValid() && !assignedIPv6.IsValid() {
 		return nil, markTerminal(E.New("HIP requires an assigned IP address"))
 	}
-	if reportedGPOS == "" {
-		return nil, markTerminal(E.New("HIP requires a reported GlobalProtect OS"))
-	}
-	md5Text, cookieIdentity, err := buildGPHIPToken(opaqueCookie)
+	md5Text, cookieIdentity, err := buildGPHIPToken(snapshot.opaqueQuery)
 	if err != nil {
 		return nil, err
 	}
@@ -166,17 +160,25 @@ func newGPHIPRunner(
 	checkURL.User = nil
 	reportURL := checkURL
 	reportURL.Path = "/ssl-vpn/hipreport.esp"
+	var wrapperPath string
+	if frontend.hip != nil {
+		wrapperPath = frontend.hip.WrapperPath
+	}
 	return &gpHIPRunner{
-		client:               client,
+		network:              frontend.profile.network,
+		jar:                  snapshot.jar,
+		wrapperPath:          wrapperPath,
+		localHostname:        frontend.profile.localHostname,
+		userAgent:            frontend.profile.userAgent,
 		checkURL:             &checkURL,
 		reportURL:            &reportURL,
-		authenticatedAddress: authenticatedAddress.Unmap(),
-		cookie:               opaqueCookie,
+		authenticatedAddress: snapshot.authenticatedAddress.Unmap(),
+		cookie:               snapshot.opaqueQuery,
 		cookieIdentity:       cookieIdentity,
 		assignedIPv4:         assignedIPv4,
 		assignedIPv6:         assignedIPv6,
-		appVersion:           appVersion,
-		reportedOS:           reportedGPOS,
+		appVersion:           snapshot.clientVersion,
+		reportedOS:           reportedGPOS(frontend.profile),
 		interval:             interval,
 		md5:                  md5Text,
 	}, nil
@@ -184,36 +186,11 @@ func newGPHIPRunner(
 
 func (r *gpHIPRunner) Check(ctx context.Context) (gpHIPCheckResult, error) {
 	result := gpHIPCheckResult{NextCheck: r.interval}
-	transport := r.client.httpTransport.Clone()
+	httpClient, transport, err := r.network.newPinnedHTTPClient(r.checkURL, &pinnedPeer{address: r.authenticatedAddress}, r.jar, "GlobalProtect HIP")
+	if err != nil {
+		return result, markTerminal(err)
+	}
 	defer transport.CloseIdleConnections()
-	gatewayHost := r.checkURL.Hostname()
-	transport.DialContext = func(dialContext context.Context, network string, address string) (net.Conn, error) {
-		destinationHost, destinationPort, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, markTerminal(E.Cause(err, "parse GlobalProtect HIP destination"))
-		}
-		if !strings.EqualFold(destinationHost, gatewayHost) {
-			return nil, markTerminal(E.New("HIP attempted to dial outside the authenticated gateway origin"))
-		}
-		parsedPort, err := strconv.ParseUint(destinationPort, 10, 16)
-		if err != nil || parsedPort == 0 {
-			return nil, markTerminal(E.New("HIP attempted to dial an invalid gateway port"))
-		}
-		destination := M.ParseSocksaddrHostPort(peerDestinationHost(r.authenticatedAddress, gatewayHost), uint16(parsedPort))
-		dialer := r.client.options.Dialer
-		conn, err := dialer.DialContext(dialContext, network, destination)
-		if err != nil {
-			return nil, err
-		}
-		return conn, nil
-	}
-	httpClient := &http.Client{
-		Transport: r.client.wrapHTTPTransport(transport),
-		Jar:       r.client.httpClient.Jar,
-		CheckRedirect: func(request *http.Request, previousRequests []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	var checkBody strings.Builder
 	checkBody.WriteString("client-role=global-protect-full&")
 	checkBody.WriteString(r.cookie)
@@ -241,7 +218,7 @@ func (r *gpHIPRunner) Check(ctx context.Context) (gpHIPCheckResult, error) {
 		return gpHIPCheckResult{}, markTerminal(E.New("HIP check response omitted a valid hip-report-needed value"))
 	}
 	var report []byte
-	if r.client.options.HIP != nil && r.client.options.HIP.WrapperPath != "" {
+	if r.wrapperPath != "" {
 		report, err = r.runWrapper(ctx)
 	} else {
 		report, err = r.buildReport()
@@ -356,8 +333,8 @@ func (r *gpHIPRunner) post(
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	userAgent := gpUserAgent
-	if r.client.options.UserAgent != "" {
-		userAgent = r.client.options.UserAgent
+	if r.userAgent != "" {
+		userAgent = r.userAgent
 	}
 	request.Header.Set("User-Agent", userAgent)
 	response, err := httpClient.Do(request)
@@ -453,7 +430,7 @@ func parseGPHIPResponse(content []byte, operation string, opaqueCookie string) (
 }
 
 func (r *gpHIPRunner) buildReport() ([]byte, error) {
-	hostname := r.client.options.LocalHostname
+	hostname := r.localHostname
 	networkInterfaces, err := net.Interfaces()
 	if err != nil {
 		return nil, markTerminal(E.Cause(err, "list network interfaces for GlobalProtect HIP report"))
@@ -563,7 +540,7 @@ func formatGPHIPMAC(address net.HardwareAddr) string {
 
 // Upstream run_hip_script passes only these legacy long options and clears inherited APP_VERSION before optionally setting the negotiated client version.
 func (r *gpHIPRunner) runWrapper(ctx context.Context) ([]byte, error) {
-	wrapperPath := r.client.options.HIP.WrapperPath
+	wrapperPath := r.wrapperPath
 	arguments := []string{"--cookie", r.cookie}
 	if r.assignedIPv4.IsValid() {
 		arguments = append(arguments, "--client-ip", r.assignedIPv4.String())

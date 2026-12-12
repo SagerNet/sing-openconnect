@@ -97,7 +97,7 @@ type ncTNCCFunkCertificateAttributeRequest struct {
 }
 
 type ncBuiltInTNCCRunner struct {
-	client                *Client
+	profile               *clientProfile
 	serverURL             *url.URL
 	acceptedAddress       netip.Addr
 	jar                   http.CookieJar
@@ -121,7 +121,7 @@ func newNCTNCCRunner(
 	jar http.CookieJar,
 	peerCertificate *x509.Certificate,
 ) (ncTNCCRunner, error) {
-	options := frontend.client.options.TNCC
+	options := frontend.tncc
 	if options != nil && options.WrapperPath != "" {
 		return newNCExternalTNCCRunner(frontend, serverURL, acceptedAddress, jar, peerCertificate)
 	}
@@ -137,7 +137,7 @@ func newNCBuiltInTNCCRunner(
 	if serverURL == nil || jar == nil {
 		return nil, markTerminal(E.New("built-in TNCC requires a server URL and cookie jar"))
 	}
-	options := frontend.client.options.TNCC
+	options := frontend.tncc
 	userAgent := ncTNCCDefaultUserAgent
 	deviceID := ""
 	machineIdentification := false
@@ -148,12 +148,12 @@ func newNCBuiltInTNCCRunner(
 		deviceID = options.DeviceID
 		machineIdentification = options.MachineIdentificationEnabled
 	}
-	httpClient, transport, _, err := newNCPinnedHTTPClient(frontend.client, serverURL, acceptedAddress, jar)
+	httpClient, transport, err := frontend.profile.network.newPinnedHTTPClient(serverURL, &pinnedPeer{address: acceptedAddress}, jar, "Network Connect")
 	if err != nil {
 		return nil, err
 	}
 	runner := &ncBuiltInTNCCRunner{
-		client:                frontend.client,
+		profile:               frontend.profile,
 		serverURL:             cloneNCURL(serverURL),
 		acceptedAddress:       acceptedAddress,
 		jar:                   jar,
@@ -162,8 +162,8 @@ func newNCBuiltInTNCCRunner(
 		userAgent:             userAgent,
 		deviceID:              deviceID,
 		machineIdentification: machineIdentification,
-		platform:              reportedNCTNCCPlatform(frontend.client),
-		hostname:              frontend.localHostname,
+		platform:              reportedNCTNCCPlatform(frontend.profile),
+		hostname:              frontend.profile.localHostname,
 	}
 	if machineIdentification {
 		runner.macAddresses, err = observedNCTNCCMACAddresses()
@@ -773,9 +773,9 @@ func observedNCTNCCMACAddresses() ([]string, error) {
 	return addresses, nil
 }
 
-func reportedNCTNCCPlatform(client *Client) string {
-	if client.options.ReportedOS != "" {
-		return client.options.ReportedOS
+func reportedNCTNCCPlatform(profile *clientProfile) string {
+	if profile.reportedOS != "" {
+		return profile.reportedOS
 	}
 	return runtime.GOOS + " " + runtime.GOARCH
 }

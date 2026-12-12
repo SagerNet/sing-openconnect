@@ -31,8 +31,8 @@ var anyConnectMCAHashes = []anyConnectMCAHash{
 	{name: "sha256", hash: crypto.SHA256},
 }
 
-func buildAnyConnectMCAResponse(client *Client, identity *mcaIdentity, form anyConnectForm) ([]byte, error) {
-	if client == nil || identity == nil || identity.Signer == nil {
+func buildAnyConnectMCAResponse(profile *anyConnectProfile, identity *mcaIdentity, form anyConnectForm) ([]byte, error) {
+	if profile == nil || identity == nil || identity.Signer == nil {
 		return nil, E.New("multiple-certificate authentication requires an MCA identity")
 	}
 	if len(form.RawResponse) == 0 {
@@ -63,11 +63,11 @@ func buildAnyConnectMCAResponse(client *Client, identity *mcaIdentity, form anyC
 	if err != nil {
 		return nil, E.Cause(err, "encode AnyConnect MCA root")
 	}
-	err = encodeAnyConnectVersionAndDevice(encoder, client)
+	err = encodeAnyConnectVersionAndDevice(encoder, profile)
 	if err != nil {
 		return nil, err
 	}
-	err = encodeAnyConnectCapabilities(encoder, client)
+	err = encodeAnyConnectCapabilities(encoder, profile)
 	if err != nil {
 		return nil, err
 	}

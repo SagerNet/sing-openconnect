@@ -22,7 +22,6 @@ import (
 )
 
 const (
-	cstpConnectTimeout         = 30 * time.Second
 	cstpDefaultBaseMTU         = 1406
 	cstpDTLSOverhead           = 82
 	cstpLegacyMasterSecretSize = 48
@@ -56,7 +55,7 @@ type cstpConnectedTransport struct {
 }
 
 // Upstream start_cstp_connection sends CONNECT /CSCOSSLC/tunnel on a new TLS connection with the webvpn cookie and CSTP/DTLS capability headers.
-func connectCSTP(ctx context.Context, client *Client, session *anyConnectSessionState) (*cstpConnectedTransport, error) {
+func connectCSTP(ctx context.Context, profile *anyConnectProfile, session *anyConnectSessionState) (*cstpConnectedTransport, error) {
 	session.access.Lock()
 	sessionSnapshot := &anyConnectSessionState{
 		ServerURL:            cloneAnyConnectURL(session.ServerURL),
@@ -67,7 +66,7 @@ func connectCSTP(ctx context.Context, client *Client, session *anyConnectSession
 	}
 	session.access.Unlock()
 	serverURL := sessionSnapshot.ServerURL
-	port, err := anyConnectURLPort(serverURL)
+	port, err := endpointPort(serverURL)
 	if err != nil {
 		return nil, markTerminal(err)
 	}
@@ -77,7 +76,7 @@ func connectCSTP(ctx context.Context, client *Client, session *anyConnectSession
 		destinationHost = sessionSnapshot.AuthenticatedAddress.String()
 	}
 	destination := M.ParseSocksaddrHostPort(destinationHost, port)
-	dialer := client.options.Dialer
+	dialer := profile.network.dialer
 	rawConnection, err := dialer.DialContext(ctx, N.NetworkTCP, destination)
 	if err != nil && dynamicDNS {
 		dynamicDNSError := E.Cause(err, "connect dynamic AnyConnect CSTP TCP transport")
@@ -92,7 +91,7 @@ func connectCSTP(ctx context.Context, client *Client, session *anyConnectSession
 		return nil, E.Cause(err, "connect AnyConnect CSTP TCP transport")
 	}
 	if dynamicDNS {
-		remoteAddress := client.connectionPeerAddress(rawConnection)
+		remoteAddress := profile.network.connectionPeerAddress(rawConnection)
 		if remoteAddress.IsValid() {
 			sessionSnapshot.AuthenticatedAddress = remoteAddress
 			session.access.Lock()
@@ -100,42 +99,20 @@ func connectCSTP(ctx context.Context, client *Client, session *anyConnectSession
 			session.access.Unlock()
 		}
 	}
-	setupComplete := false
-	defer func() {
-		if !setupComplete {
-			_ = rawConnection.Close()
-		}
-	}()
-	stopCancellation := context.AfterFunc(ctx, func() {
-		_ = rawConnection.Close()
-	})
-	defer stopCancellation()
-	deadline := time.Now().Add(cstpConnectTimeout)
-	if contextDeadline, hasDeadline := ctx.Deadline(); hasDeadline && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
-	err = rawConnection.SetDeadline(deadline)
+	setup, err := profile.network.startTunnelTLS(ctx, rawConnection, serverURL.Hostname(), "AnyConnect CSTP")
 	if err != nil {
-		return nil, E.Cause(err, "set CSTP connection deadline")
+		return nil, err
 	}
-	tlsConfiguration := client.tlsConfig.Clone()
-	if tlsConfiguration.ServerName == "" {
-		tlsConfiguration.ServerName = serverURL.Hostname()
-	}
-	tlsConfiguration.NextProtos = []string{"http/1.1"}
-	tlsConnection := tls.Client(rawConnection, tlsConfiguration)
-	err = tlsConnection.HandshakeContext(ctx)
-	if err != nil {
-		return nil, E.Cause(err, "handshake AnyConnect CSTP TLS")
-	}
+	defer setup.abort()
+	tlsConnection := setup.conn
 	masterSecret := make([]byte, cstpLegacyMasterSecretSize)
-	if !client.options.NoUDP {
+	if !profile.noUDP {
 		_, err = rand.Read(masterSecret)
 		if err != nil {
 			return nil, E.Cause(err, "generate AnyConnect legacy DTLS master secret")
 		}
 	}
-	request, err := buildCSTPConnectRequest(client, sessionSnapshot, masterSecret, client.connectionPeerAddress(rawConnection))
+	request, err := buildCSTPConnectRequest(profile, sessionSnapshot, masterSecret, profile.network.connectionPeerAddress(rawConnection))
 	if err != nil {
 		return nil, markTerminal(err)
 	}
@@ -172,19 +149,17 @@ func connectCSTP(ctx context.Context, client *Client, session *anyConnectSession
 		}
 		return nil, markTerminal(E.Errors(ErrProtocolNotSupported, rejection))
 	}
-	connectedAddress := client.connectionPeerAddress(rawConnection)
+	connectedAddress := profile.network.connectionPeerAddress(rawConnection)
 	if connectedAddress.IsValid() {
 		sessionSnapshot.AuthenticatedAddress = connectedAddress
 	}
-	negotiated, err := parseCSTPResponse(headers, dtlsOptions, serverURL, sessionSnapshot.AuthenticatedAddress, masterSecret, client)
+	negotiated, err := parseCSTPResponse(headers, dtlsOptions, serverURL, sessionSnapshot.AuthenticatedAddress, masterSecret, profile)
 	if err != nil {
 		return nil, markTerminal(err)
 	}
-	err = tlsConnection.SetDeadline(time.Time{})
-	if err != nil {
-		return nil, E.Cause(err, "clear CSTP connection deadline")
+	if err = setup.finish(); err != nil {
+		return nil, err
 	}
-	setupComplete = true
 	return &cstpConnectedTransport{
 		connection: tlsConnection,
 		reader:     reader,
@@ -280,15 +255,15 @@ func readCSTPResponseHeaders(reader *bufio.Reader) (http.Header, []cstpDTLSOptio
 }
 
 func buildCSTPConnectRequest(
-	client *Client,
+	profile *anyConnectProfile,
 	session *anyConnectSessionState,
 	masterSecret []byte,
 	remoteAddress netip.Addr,
 ) ([]byte, error) {
 	serverURL := session.ServerURL
-	userAgent := anyConnectUserAgent(client)
-	localHostname := client.options.LocalHostname
-	baseMTU, tunnelMTU := calculateCSTPRequestMTU(client.options.BaseMTU, client.options.MTU, remoteAddress)
+	userAgent := profile.anyConnectUserAgent()
+	localHostname := profile.localHostname
+	baseMTU, tunnelMTU := calculateCSTPRequestMTU(profile.baseMTU, profile.mtu, remoteAddress)
 	for name, value := range map[string]string{
 		"server":         serverURL.Host,
 		"user agent":     userAgent,
@@ -310,22 +285,22 @@ func buildCSTPConnectRequest(
 	request.WriteString("\r\nX-CSTP-Version: 1\r\nX-CSTP-Hostname: ")
 	request.WriteString(localHostname)
 	request.WriteString("\r\nX-CSTP-Protocol: Copyright (c) 2004 Cisco Systems, Inc.\r\n")
-	if client.options.Mobile != nil {
+	if profile.mobile != nil {
 		request.WriteString("X-AnyConnect-Identifier-ClientVersion: ")
-		request.WriteString(client.options.Version)
+		request.WriteString(profile.version)
 		request.WriteString("\r\nX-AnyConnect-Identifier-Platform: ")
-		request.WriteString(reportedAnyConnectOS(client))
+		request.WriteString(profile.reportedOS)
 		request.WriteString("\r\nX-AnyConnect-Identifier-PlatformVersion: ")
-		request.WriteString(client.options.Mobile.PlatformVersion)
+		request.WriteString(profile.mobile.PlatformVersion)
 		request.WriteString("\r\nX-AnyConnect-Identifier-DeviceType: ")
-		request.WriteString(client.options.Mobile.DeviceType)
+		request.WriteString(profile.mobile.DeviceType)
 		request.WriteString("\r\nX-AnyConnect-Identifier-Device-UniqueID: ")
-		request.WriteString(client.options.Mobile.DeviceUniqueID)
+		request.WriteString(profile.mobile.DeviceUniqueID)
 		request.WriteString("\r\n")
 	}
-	if !client.options.CompressionDisabled {
+	if !profile.compressionDisabled {
 		request.WriteString("X-CSTP-Accept-Encoding: oc-lz4,lzs")
-		if client.options.CompressionMode == CompressionModeAll {
+		if profile.compressionMode == CompressionModeAll {
 			request.WriteString(",deflate")
 		}
 		request.WriteString("\r\n")
@@ -334,43 +309,43 @@ func buildCSTPConnectRequest(
 	request.WriteString(strconv.FormatUint(uint64(baseMTU), 10))
 	request.WriteString("\r\nX-CSTP-MTU: ")
 	request.WriteString(strconv.FormatUint(uint64(tunnelMTU), 10))
-	if client.options.IPv6Disabled {
+	if profile.ipv6Disabled {
 		request.WriteString("\r\nX-CSTP-Address-Type: IPv4\r\n")
 	} else {
 		request.WriteString("\r\nX-CSTP-Address-Type: IPv6,IPv4\r\nX-CSTP-Full-IPv6-Capability: true\r\n")
 	}
 	for _, address := range session.PreviousAddresses {
-		if client.options.IPv6Disabled && address.Addr().Is6() {
+		if profile.ipv6Disabled && address.Addr().Is6() {
 			continue
 		}
 		request.WriteString("X-CSTP-Address: ")
 		request.WriteString(address.Addr().String())
 		request.WriteString("\r\n")
 	}
-	if !client.options.NoUDP {
+	if !profile.noUDP {
 		request.WriteString("X-DTLS-Master-Secret: ")
 		request.WriteString(strings.ToUpper(hex.EncodeToString(masterSecret)))
 		request.WriteString("\r\n")
-		if client.options.DTLSCipherSuites != "" || client.options.DTLS12CipherSuites != "" {
-			if client.options.DTLSCipherSuites != "" {
+		if profile.dtlsCipherSuites != "" || profile.dtls12CipherSuites != "" {
+			if profile.dtlsCipherSuites != "" {
 				request.WriteString("X-DTLS-CipherSuite: ")
-				request.WriteString(client.options.DTLSCipherSuites)
+				request.WriteString(profile.dtlsCipherSuites)
 				request.WriteString("\r\n")
 			}
-			if client.options.DTLS12CipherSuites != "" {
+			if profile.dtls12CipherSuites != "" {
 				request.WriteString("X-DTLS12-CipherSuite: ")
-				request.WriteString(client.options.DTLS12CipherSuites)
+				request.WriteString(profile.dtls12CipherSuites)
 				request.WriteString("\r\n")
 			}
 		} else {
 			request.WriteString("X-DTLS-CipherSuite: PSK-NEGOTIATE:OC2-DTLS1_2-CHACHA20-POLY1305:OC-DTLS1_2-AES256-GCM:OC-DTLS1_2-AES128-GCM:DHE-RSA-AES256-SHA:DHE-RSA-AES128-SHA:AES256-SHA:AES128-SHA")
-			if client.options.AllowInsecureCrypto {
+			if profile.allowInsecureCrypto {
 				request.WriteString(":DES-CBC3-SHA:DES-CBC-SHA")
 			}
 			request.WriteString("\r\n")
 			request.WriteString("X-DTLS12-CipherSuite: ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-GCM-SHA256:DHE-RSA-AES256-SHA:DHE-RSA-AES128-SHA:AES256-SHA:AES128-SHA\r\n")
 		}
-		if !client.options.CompressionDisabled {
+		if !profile.compressionDisabled {
 			request.WriteString("X-DTLS-Accept-Encoding: oc-lz4,lzs\r\n")
 		}
 	}
@@ -418,7 +393,7 @@ func parseCSTPResponse(
 	serverURL *url.URL,
 	authenticatedAddress netip.Addr,
 	masterSecret []byte,
-	client *Client,
+	profile *anyConnectProfile,
 ) (cstpNegotiatedState, error) {
 	var result cstpNegotiatedState
 	mtu, err := parsePositiveCSTPInteger(headers.Get("X-CSTP-MTU"), "X-CSTP-MTU")
@@ -452,7 +427,7 @@ func parseCSTPResponse(
 	if len(result.Configuration.Addresses) == 0 {
 		return result, E.New("CSTP server did not provide a tunnel address")
 	}
-	if client.options.IPv6Disabled {
+	if profile.ipv6Disabled {
 		result.Configuration.Addresses = slices.DeleteFunc(result.Configuration.Addresses, func(prefix netip.Prefix) bool {
 			return prefix.Addr().Is6()
 		})
@@ -502,8 +477,8 @@ func parseCSTPResponse(
 	if err != nil {
 		return result, err
 	}
-	if client.options.DPDInterval > 0 {
-		result.DPD = client.options.DPDInterval
+	if profile.dpdInterval > 0 {
+		result.DPD = profile.dpdInterval
 	}
 	result.Keepalive, err = parseCSTPDuration(headers.Get("X-CSTP-Keepalive"), "X-CSTP-Keepalive")
 	if err != nil {
@@ -540,24 +515,24 @@ func parseCSTPResponse(
 	result.Compression, err = parseAnyConnectCompression(
 		headers.Get("X-CSTP-Content-Encoding"),
 		"X-CSTP-Content-Encoding",
-		client.options.CompressionDisabled,
-		client.options.CompressionMode,
+		profile.compressionDisabled,
+		profile.compressionMode,
 		true,
 	)
 	if err != nil {
 		return result, err
 	}
-	result.Configuration = normalizeTunnelConfiguration(result.Configuration, client.options.IPv6Disabled)
-	if client.options.NoUDP {
+	result.Configuration = normalizeTunnelConfiguration(result.Configuration, profile.ipv6Disabled)
+	if profile.noUDP {
 		return result, nil
 	}
-	dtlsNegotiation, err := parseCSTPDTLSNegotiation(dtlsOptions, serverURL, authenticatedAddress, masterSecret, client, mtu)
+	dtlsNegotiation, err := parseCSTPDTLSNegotiation(dtlsOptions, serverURL, authenticatedAddress, masterSecret, profile, mtu)
 	if err != nil {
 		return result, err
 	}
 	result.DTLS = dtlsNegotiation
-	if result.DTLS != nil && client.options.DPDInterval > 0 {
-		result.DTLS.DPD = client.options.DPDInterval
+	if result.DTLS != nil && profile.dpdInterval > 0 {
+		result.DTLS.DPD = profile.dpdInterval
 	}
 	return result, nil
 }
@@ -567,10 +542,10 @@ func parseCSTPDTLSNegotiation(
 	serverURL *url.URL,
 	authenticatedAddress netip.Addr,
 	masterSecret []byte,
-	client *Client,
+	profile *anyConnectProfile,
 	mtu int,
 ) (*cstpDTLSNegotiation, error) {
-	port, err := anyConnectURLPort(serverURL)
+	port, err := endpointPort(serverURL)
 	if err != nil {
 		return nil, err
 	}
@@ -582,10 +557,10 @@ func parseCSTPDTLSNegotiation(
 		Address:             net.JoinHostPort(host, strconv.Itoa(int(port))),
 		MasterSecret:        append([]byte(nil), masterSecret...),
 		TLSConnection:       nil,
-		Dialer:              client.options.Dialer,
+		Dialer:              profile.network.dialer,
 		MTU:                 mtu,
-		AllowInsecureCrypto: client.options.AllowInsecureCrypto,
-		Logger:              client.options.Logger,
+		AllowInsecureCrypto: profile.allowInsecureCrypto,
+		Logger:              profile.logger,
 	}
 	for _, option := range dtlsOptions {
 		headerName := "X-DTLS-" + option.Suffix
@@ -616,8 +591,8 @@ func parseCSTPDTLSNegotiation(
 			negotiation.Compression, err = parseAnyConnectCompression(
 				option.Value,
 				headerName,
-				client.options.CompressionDisabled,
-				client.options.CompressionMode,
+				profile.compressionDisabled,
+				profile.compressionMode,
 				false,
 			)
 			if err != nil {
@@ -817,15 +792,4 @@ func writeCSTPBytes(connection net.Conn, content []byte) error {
 		written += n
 	}
 	return nil
-}
-
-func anyConnectURLPort(serverURL *url.URL) (uint16, error) {
-	if serverURL.Port() == "" {
-		return 443, nil
-	}
-	port, err := strconv.ParseUint(serverURL.Port(), 10, 16)
-	if err != nil || port == 0 {
-		return 0, E.New("invalid AnyConnect server port: ", serverURL.Port())
-	}
-	return uint16(port), nil
 }

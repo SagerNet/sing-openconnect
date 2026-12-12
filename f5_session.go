@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,12 +14,9 @@ import (
 
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 )
 
 const (
-	f5TLSConnectTimeout = 30 * time.Second
 	f5MaximumStatusLine = 8192
 	f5MaximumHeaderSize = 1024 * 1024
 )
@@ -37,17 +33,7 @@ type f5BufferedConn struct {
 	reader *bufio.Reader
 }
 
-func init() {
-	registerFlavorFrontend(FlavorF5, func(client *Client) (flavorFrontend, error) {
-		return newF5Frontend(client)
-	})
-}
-
-func newF5Frontend(client *Client) (*f5Frontend, error) {
-	return &f5Frontend{client: client, localHostname: client.options.LocalHostname}, nil
-}
-
-func (f *f5Frontend) ConnectTunnel(ctx context.Context, obtained obtainedSession) (clientSession, error) {
+func (f *f5Frontend) ConnectTunnel(ctx context.Context, obtained obtainedSession, output *sessionOutput) (clientSession, error) {
 	state, loaded := obtained.(*f5SessionState)
 	if !loaded || state == nil {
 		return nil, E.Extend(ErrProtocolNotSupported, "invalid F5 obtained session")
@@ -67,8 +53,8 @@ func (f *f5Frontend) ConnectTunnel(ctx context.Context, obtained obtainedSession
 	session.pppSession = &pppSession{
 		ctx:     sessionContext,
 		cancel:  cancelSession,
-		client:  f.client,
-		owner:   session,
+		profile: f.profile,
+		output:  output,
 		flavor:  "F5",
 		state:   state,
 		handler: session,
@@ -84,16 +70,26 @@ func (s *f5Session) preparePPP() (pppSessionSetup, error) {
 	}
 	s.snapshot = s.state.snapshot()
 	s.configuration = configuration
-	dtlsEnabled := configuration.dtlsEnabled && !configuration.hdlc && !s.client.options.NoUDP
+	port, err := endpointPort(s.snapshot.serverURL)
+	if err != nil {
+		return pppSessionSetup{}, err
+	}
+	s.endpoint = pppEndpoint{
+		hostname:   s.snapshot.serverURL.Hostname(),
+		port:       port,
+		peer:       s.snapshot.peer,
+		tlsRequest: configuration.connectRequest,
+		dtlsPort:   configuration.dtlsPort,
+		legacyDTLS: !configuration.dtls12,
+	}
+	dtlsEnabled := configuration.dtlsEnabled && !configuration.hdlc && !s.profile.noUDP
 	carrier, usingDTLS, carrierErr := s.connectInitialPPPCarrier(dtlsEnabled, s.snapshot.skipInitialDTLS)
 	if carrierErr != nil {
 		return pppSessionSetup{}, carrierErr
 	}
 	tunnelConfiguration := configuration.configuration
 	if !tunnelConfiguration.RemoteAddress.IsValid() {
-		s.state.access.RLock()
-		tunnelConfiguration.RemoteAddress = s.state.acceptedAddress
-		s.state.access.RUnlock()
+		tunnelConfiguration.RemoteAddress = s.snapshot.peer.load()
 	}
 	encapsulation := pppEncapsulationF5
 	if configuration.hdlc {
@@ -101,7 +97,7 @@ func (s *f5Session) preparePPP() (pppSessionSetup, error) {
 	}
 	proposedIPv4 := carrier.proposedIPv4
 	proposedIPv6 := carrier.proposedIPv6
-	if s.client.options.IPv6Disabled {
+	if s.profile.ipv6Disabled {
 		proposedIPv6 = netip.Prefix{}
 	}
 	if s.snapshot.hasPreviousAddresses {
@@ -109,7 +105,7 @@ func (s *f5Session) preparePPP() (pppSessionSetup, error) {
 		proposedIPv6 = s.snapshot.previousIPv6
 	}
 	requestNameServers := configuration.wantIPv4 && len(configuration.configuration.DNS) == 0 && len(configuration.configuration.NBNS) == 0
-	echoInterval := s.client.options.DPDInterval
+	echoInterval := s.profile.dpdInterval
 	return pppSessionSetup{
 		linkConfiguration: pppLinkConfig{
 			Carrier: pppCarrierConfig{
@@ -119,7 +115,7 @@ func (s *f5Session) preparePPP() (pppSessionSetup, error) {
 			},
 			Encapsulation:          encapsulation,
 			WantIPv4:               configuration.wantIPv4,
-			WantIPv6:               configuration.wantIPv6 && !s.client.options.IPv6Disabled,
+			WantIPv6:               configuration.wantIPv6 && !s.profile.ipv6Disabled,
 			IPv4Address:            proposedIPv4,
 			IPv6Address:            proposedIPv6,
 			LockAddresses:          s.snapshot.hasPreviousAddresses,
@@ -127,7 +123,7 @@ func (s *f5Session) preparePPP() (pppSessionSetup, error) {
 			RequestIPv4NameServers: requestNameServers,
 			EchoInterval:           echoInterval,
 			Deliver: func(packetBuffer *buf.Buffer) {
-				s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
+				s.output.deliver(s.ctx, packetBuffer)
 			},
 		},
 		configuration: tunnelConfiguration,
@@ -136,62 +132,8 @@ func (s *f5Session) preparePPP() (pppSessionSetup, error) {
 	}, nil
 }
 
-func (s *f5Session) recordAcceptedAddress(connection net.Conn) {
-	acceptedAddress := s.client.connectionPeerAddress(connection)
-	if !acceptedAddress.IsValid() {
-		return
-	}
-	s.state.access.Lock()
-	if !s.state.acceptedAddress.IsValid() {
-		s.state.acceptedAddress = acceptedAddress
-	}
-	s.state.access.Unlock()
-}
-
-func (s *f5Session) connectPPPTLS() (pppSessionCarrier, error) {
+func (s *f5Session) acceptPPPTLS(tlsConnection net.Conn) (pppSessionCarrier, error) {
 	configuration := s.configuration
-	serverPort, portErr := f5URLPort(s.snapshot.serverURL)
-	if portErr != nil {
-		return pppSessionCarrier{}, portErr
-	}
-	destination := M.ParseSocksaddrHostPort(peerDestinationHost(s.snapshot.acceptedAddress, s.snapshot.serverURL.Hostname()), serverPort)
-	dialer := s.client.options.Dialer
-	rawConnection, dialErr := dialer.DialContext(s.ctx, N.NetworkTCP, destination)
-	if dialErr != nil {
-		return pppSessionCarrier{}, E.Cause(dialErr, "connect F5 TLS transport")
-	}
-	setupComplete := false
-	defer func() {
-		if !setupComplete {
-			_ = rawConnection.Close()
-		}
-	}()
-	stopCancellation := context.AfterFunc(s.ctx, func() {
-		_ = rawConnection.Close()
-	})
-	defer stopCancellation()
-	deadline := time.Now().Add(f5TLSConnectTimeout)
-	if contextDeadline, hasDeadline := s.ctx.Deadline(); hasDeadline && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
-	deadlineErr := rawConnection.SetDeadline(deadline)
-	if deadlineErr != nil {
-		return pppSessionCarrier{}, E.Cause(deadlineErr, "set F5 TLS connection deadline")
-	}
-	tlsConfiguration := s.client.tlsConfig.Clone()
-	if tlsConfiguration.ServerName == "" {
-		tlsConfiguration.ServerName = s.snapshot.serverURL.Hostname()
-	}
-	tlsConfiguration.NextProtos = []string{"http/1.1"}
-	tlsConnection := tls.Client(rawConnection, tlsConfiguration)
-	handshakeErr := tlsConnection.HandshakeContext(s.ctx)
-	if handshakeErr != nil {
-		return pppSessionCarrier{}, E.Cause(handshakeErr, "handshake F5 TLS transport")
-	}
-	writeErr := writeF5Bytes(tlsConnection, configuration.connectRequest)
-	if writeErr != nil {
-		return pppSessionCarrier{}, writeErr
-	}
 	reader := bufio.NewReader(tlsConnection)
 	statusCode, responseHeader, responseErr := readF5HTTPHeader(reader)
 	if responseErr != nil {
@@ -207,12 +149,6 @@ func (s *f5Session) connectPPPTLS() (pppSessionCarrier, error) {
 	if addressErr != nil {
 		return pppSessionCarrier{}, markTerminal(addressErr)
 	}
-	clearDeadlineErr := tlsConnection.SetDeadline(time.Time{})
-	if clearDeadlineErr != nil {
-		return pppSessionCarrier{}, E.Cause(clearDeadlineErr, "clear F5 TLS connection deadline")
-	}
-	s.recordAcceptedAddress(rawConnection)
-	setupComplete = true
 	return pppSessionCarrier{
 		connection:   &f5BufferedConn{Conn: tlsConnection, reader: reader},
 		proposedIPv4: proposedIPv4,
@@ -221,30 +157,8 @@ func (s *f5Session) connectPPPTLS() (pppSessionCarrier, error) {
 	}, nil
 }
 
-func (s *f5Session) connectPPPDTLS(ctx context.Context) (pppSessionCarrier, error) {
+func (s *f5Session) acceptPPPDTLS(ctx context.Context, connection *certificateDTLSConn) (pppSessionCarrier, error) {
 	configuration := s.configuration
-	tlsConfiguration := s.client.tlsConfig.Clone()
-	if tlsConfiguration.ServerName == "" {
-		tlsConfiguration.ServerName = s.snapshot.serverURL.Hostname()
-	}
-	connection, connectErr := connectCertificateDTLS(ctx, certificateDTLSNegotiation{
-		Address:           net.JoinHostPort(peerDestinationHost(s.snapshot.acceptedAddress, s.snapshot.serverURL.Hostname()), strconv.Itoa(int(configuration.dtlsPort))),
-		ServerName:        s.snapshot.serverURL.Hostname(),
-		TLSConfig:         tlsConfiguration,
-		Dialer:            s.client.options.Dialer,
-		MTU:               f5DTLSRecordMTU(s.snapshot.acceptedAddress),
-		LegacyVersion:     !configuration.dtls12,
-		AllowLegacyCrypto: s.client.options.AllowInsecureCrypto,
-	})
-	if connectErr != nil {
-		return pppSessionCarrier{}, connectErr
-	}
-	setupComplete := false
-	defer func() {
-		if !setupComplete {
-			_ = connection.Close()
-		}
-	}()
 	if connection.DataMTU() > 0 && len(configuration.connectRequest) > connection.DataMTU() {
 		return pppSessionCarrier{}, E.New("DTLS connect request exceeds negotiated datagram MTU")
 	}
@@ -257,8 +171,6 @@ func (s *f5Session) connectPPPDTLS(ctx context.Context) (pppSessionCarrier, erro
 		return pppSessionCarrier{}, E.New("DTLS data MTU is too small for PPP")
 	}
 	tunnelMTU := min(int(configuration.configuration.MTU), dataMTU)
-	s.recordAcceptedAddress(connection)
-	setupComplete = true
 	return pppSessionCarrier{
 		connection:   connection,
 		datagram:     true,
@@ -326,13 +238,6 @@ func probeF5DTLS(
 		}
 		return proposedIPv4, proposedIPv6, nil
 	}
-}
-
-func f5DTLSRecordMTU(acceptedAddress netip.Addr) int {
-	if !acceptedAddress.Is4() {
-		return 1232
-	}
-	return 1400
 }
 
 func readF5HTTPHeader(reader *bufio.Reader) (int, http.Header, error) {
@@ -410,21 +315,6 @@ func parseF5ProposedAddresses(header http.Header) (netip.Prefix, netip.Prefix, e
 		ipv6Prefix = netip.PrefixFrom(address, 64)
 	}
 	return ipv4Prefix, ipv6Prefix, nil
-}
-
-func writeF5Bytes(connection net.Conn, content []byte) error {
-	written := 0
-	for written < len(content) {
-		count, writeErr := connection.Write(content[written:])
-		if writeErr != nil {
-			return E.Cause(writeErr, "write F5 tunnel request")
-		}
-		if count <= 0 {
-			return E.New("short F5 tunnel request write")
-		}
-		written += count
-	}
-	return nil
 }
 
 func (c *f5BufferedConn) Read(content []byte) (int, error) {

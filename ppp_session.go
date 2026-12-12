@@ -25,8 +25,8 @@ type pppSessionState interface {
 
 type pppSessionHandler interface {
 	preparePPP() (pppSessionSetup, error)
-	connectPPPTLS() (pppSessionCarrier, error)
-	connectPPPDTLS(ctx context.Context) (pppSessionCarrier, error)
+	acceptPPPTLS(connection net.Conn) (pppSessionCarrier, error)
+	acceptPPPDTLS(ctx context.Context, connection *certificateDTLSConn) (pppSessionCarrier, error)
 	setSkipInitialDTLS(skip bool)
 	storePPPConfiguration(state pppSessionConfigurationState)
 	recordPPPTermination(termination pppSessionTermination)
@@ -69,10 +69,11 @@ type pppSessionTermination struct {
 }
 
 type pppSession struct {
+	endpoint          pppEndpoint
 	ctx               context.Context
 	cancel            context.CancelFunc
-	client            *Client
-	owner             clientSession
+	profile           *clientProfile
+	output            *sessionOutput
 	flavor            string
 	state             pppSessionState
 	handler           pppSessionHandler
@@ -123,7 +124,7 @@ func (s *pppSession) Start() error {
 		s.terminate(setupErr)
 		return setupErr
 	}
-	setup.linkConfiguration.Logger = s.client.options.Logger
+	setup.linkConfiguration.Logger = s.profile.logger
 	link, linkErr := newPPPLink(context.WithoutCancel(s.ctx), setup.linkConfiguration)
 	if linkErr != nil {
 		_ = setup.linkConfiguration.Carrier.Connection.Close()
@@ -167,7 +168,7 @@ func (s *pppSession) Start() error {
 	if setup.usingDTLS {
 		transport = TransportDTLS
 	}
-	s.client.setActiveTransport(s.owner, transport)
+	s.output.setTransport(transport)
 	s.waitGroup.Add(1)
 	go s.controlLoop(link, setup.usingDTLS)
 	return nil
@@ -176,7 +177,7 @@ func (s *pppSession) Start() error {
 func (s *pppSession) connectInitialPPPCarrier(dtlsEnabled bool, skipInitialDTLS bool) (pppSessionCarrier, bool, error) {
 	if dtlsEnabled && !skipInitialDTLS {
 		dtlsContext, cancelDTLS := context.WithTimeout(s.ctx, pppInitialDTLSWindow)
-		dtlsCarrier, dtlsErr := s.handler.connectPPPDTLS(dtlsContext)
+		dtlsCarrier, dtlsErr := s.connectPPPDTLS(dtlsContext)
 		cancelDTLS()
 		if dtlsErr == nil {
 			return dtlsCarrier, true, nil
@@ -184,11 +185,11 @@ func (s *pppSession) connectInitialPPPCarrier(dtlsEnabled bool, skipInitialDTLS 
 		if E.IsMulti(dtlsErr, ErrSessionRejected) || s.ctx.Err() != nil {
 			return pppSessionCarrier{}, false, dtlsErr
 		}
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, s.flavor, " DTLS did not establish; using TLS: ", dtlsErr)
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, s.flavor, " DTLS did not establish; using TLS: ", dtlsErr)
 		}
 	}
-	tlsCarrier, tlsErr := s.handler.connectPPPTLS()
+	tlsCarrier, tlsErr := s.connectPPPTLS()
 	if tlsErr != nil {
 		return pppSessionCarrier{}, false, tlsErr
 	}
@@ -244,15 +245,15 @@ func (s *pppSession) controlLoop(link *pppLink, usingDTLS bool) {
 			return
 		case <-retryChannel:
 			dtlsContext, cancelDTLS := context.WithTimeout(s.ctx, pppInitialDTLSWindow)
-			carrier, connectErr := s.handler.connectPPPDTLS(dtlsContext)
+			carrier, connectErr := s.connectPPPDTLS(dtlsContext)
 			cancelDTLS()
 			if connectErr != nil {
 				if E.IsMulti(connectErr, ErrSessionRejected) || s.ctx.Err() != nil {
 					s.terminate(connectErr)
 					return
 				}
-				if s.client.options.Logger != nil {
-					s.client.options.Logger.DebugContext(s.ctx, s.flavor, " late DTLS attempt failed: ", connectErr)
+				if s.profile.logger != nil {
+					s.profile.logger.DebugContext(s.ctx, s.flavor, " late DTLS attempt failed: ", connectErr)
 				}
 				retryTimer.Reset(pppLateDTLSRetryPeriod)
 				continue
@@ -281,7 +282,7 @@ func (s *pppSession) controlLoop(link *pppLink, usingDTLS bool) {
 					switchErr = terminal.err
 				}
 				_ = carrier.connection.Close()
-				s.client.setActiveTransport(s.owner, "")
+				s.output.setTransport("")
 				s.terminate(switchErr)
 				return
 			}
@@ -289,11 +290,10 @@ func (s *pppSession) controlLoop(link *pppLink, usingDTLS bool) {
 			s.usingDTLS = true
 			s.localSourceIP = carrier.localSourceIP
 			s.access.Unlock()
-			s.client.setActiveTransport(s.owner, TransportDTLS)
+			s.output.setTransport(TransportDTLS)
 			s.handler.setSkipInitialDTLS(false)
 			s.publishPPPConfiguration(link.TunnelConfiguration())
-			clientConfiguration := s.client.setTunnelConfiguration(s.TunnelConfiguration())
-			s.client.publishTunnelConfigurationEvent(TunnelConfigurationEventReestablishment, clientConfiguration)
+			s.output.updateConfiguration(TunnelConfigurationEventReestablishment, s.TunnelConfiguration())
 			retryChannel = nil
 		}
 	}
@@ -315,13 +315,6 @@ func (s *pppSession) TunnelConfiguration() TunnelConfiguration {
 	s.access.RLock()
 	defer s.access.RUnlock()
 	return cloneTunnelConfiguration(s.configuration)
-}
-
-func (s *pppSession) WriteDataPackets(payloads [][]byte) error {
-	if len(payloads) == 0 {
-		return nil
-	}
-	return s.WriteDataPacketBuffers(newPacketBuffersFrom(payloads))
 }
 
 func (s *pppSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
@@ -363,7 +356,8 @@ func (s *pppSession) terminate(err error) {
 		usingDTLS := s.usingDTLS
 		s.link = nil
 		s.access.Unlock()
-		s.client.stopActiveTransport(s.owner)
+		s.output.stop()
+		s.cancel()
 		s.handler.recordPPPTermination(pppSessionTermination{
 			err:       err,
 			wasReady:  wasReady,
@@ -382,7 +376,6 @@ func (s *pppSession) terminate(err error) {
 				}
 			}
 		}
-		s.cancel()
 		s.state.detachSession(s)
 		if err != nil {
 			s.done <- err

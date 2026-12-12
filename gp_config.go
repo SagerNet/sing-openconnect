@@ -6,9 +6,7 @@ import (
 	"encoding/xml"
 	"io"
 	"math"
-	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -66,60 +64,29 @@ type gpRawESPConfiguration struct {
 }
 
 func (f *gpFrontend) fetchTunnelConfiguration(ctx context.Context, snapshot gpSessionSnapshot) (*gpTunnelConfiguration, error) {
-	requestBody := buildGPConfigurationRequest(f.client, snapshot)
+	requestBody := buildGPConfigurationRequest(f.profile, snapshot)
 	requestURL := cloneGPURL(snapshot.serverURL)
 	requestURL.Path = gpConfigurationPath
 	requestURL.RawPath = ""
 	requestURL.RawQuery = ""
 	requestURL.ForceQuery = false
 	requestURL.Fragment = ""
-	transport := f.client.httpTransport.Clone()
+	peer := &pinnedPeer{address: snapshot.authenticatedAddress}
+	configurationClient, transport, err := f.profile.network.newPinnedHTTPClient(requestURL, peer, snapshot.jar, "GlobalProtect")
+	if err != nil {
+		return nil, markTerminal(err)
+	}
 	defer transport.CloseIdleConnections()
-	gatewayHostname := requestURL.Hostname()
-	gatewayPort := effectiveGPPort(requestURL)
-	transport.DialContext = func(dialContext context.Context, network string, address string) (net.Conn, error) {
-		destinationHostname, destinationPort, splitErr := net.SplitHostPort(address)
-		if splitErr != nil {
-			return nil, markTerminal(E.Cause(splitErr, "parse GlobalProtect configuration destination"))
-		}
-		if !strings.EqualFold(destinationHostname, gatewayHostname) || destinationPort != gatewayPort {
-			return nil, markTerminal(E.New("configuration attempted to dial outside the authenticated gateway endpoint"))
-		}
-		parsedPort, parseErr := strconv.ParseUint(destinationPort, 10, 16)
-		if parseErr != nil || parsedPort == 0 {
-			return nil, markTerminal(E.New("configuration attempted to dial an invalid gateway port"))
-		}
-		destinationHost := gatewayHostname
-		if snapshot.authenticatedAddress.IsValid() {
-			destinationHost = snapshot.authenticatedAddress.String()
-		}
-		dialer := f.client.options.Dialer
-		destination := M.ParseSocksaddrHostPort(destinationHost, uint16(parsedPort))
-		return dialer.DialContext(dialContext, network, destination)
-	}
-	configurationClient := &http.Client{
-		Transport: f.client.wrapHTTPTransport(transport),
-		Jar:       f.client.httpClient.Jar,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL.String(), strings.NewReader(requestBody))
 	if err != nil {
 		return nil, markTerminal(E.Cause(err, "create GlobalProtect configuration request"))
 	}
-	peer := &pinnedHTTPPeer{address: snapshot.authenticatedAddress}
-	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
-		GotConn: func(info httptrace.GotConnInfo) {
-			peer.record(f.client.connectionPeerAddress(info.Conn))
-		},
-	}))
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	userAgent := gpUserAgent
-	if f.client.options.UserAgent != "" {
-		userAgent = f.client.options.UserAgent
+	if f.profile.userAgent != "" {
+		userAgent = f.profile.userAgent
 	}
 	request.Header.Set("User-Agent", userAgent)
 	response, err := configurationClient.Do(request)
@@ -155,7 +122,7 @@ func (f *gpFrontend) fetchTunnelConfiguration(ctx context.Context, snapshot gpSe
 	if string(responseBody) == "errors getting SSL/VPN config" {
 		return nil, E.Errors(ErrSessionRejected, E.New("gateway rejected the configuration cookie"))
 	}
-	configuration, err := parseGPTunnelConfiguration(ctx, f.client, responseBody, peer.load())
+	configuration, err := parseGPTunnelConfiguration(ctx, f.profile, responseBody, peer.load())
 	if err != nil {
 		return nil, err
 	}
@@ -163,24 +130,24 @@ func (f *gpFrontend) fetchTunnelConfiguration(ctx context.Context, snapshot gpSe
 }
 
 // /tmp/openconnect/gpst.c:gpst_get_config() appends options without parsing and re-encoding the authenticated query, so its byte order remains part of the gateway contract.
-func buildGPConfigurationRequest(client *Client, snapshot gpSessionSnapshot) string {
+func buildGPConfigurationRequest(profile *clientProfile, snapshot gpSessionSnapshot) string {
 	var body strings.Builder
 	body.WriteString("client-type=1&protocol-version=p1&internal=no")
 	appendGPEncodedOption(&body, "app-version", snapshot.clientVersion)
 	ipv6Support := "yes"
-	if client.options.IPv6Disabled {
+	if profile.ipv6Disabled {
 		ipv6Support = "no"
 	}
 	appendGPEncodedOption(&body, "ipv6-support", ipv6Support)
-	appendGPEncodedOption(&body, "clientos", reportedGPOS(client))
-	appendGPEncodedOption(&body, "os-version", client.options.ReportedOS)
+	appendGPEncodedOption(&body, "clientos", reportedGPOS(profile))
+	appendGPEncodedOption(&body, "os-version", profile.reportedOS)
 	appendGPEncodedOption(&body, "hmac-algo", "sha1,md5,sha256")
 	appendGPEncodedOption(&body, "enc-algo", "aes-128-cbc,aes-256-cbc")
-	if snapshot.previousIPv4.IsValid() || !client.options.IPv6Disabled && snapshot.previousIPv6.IsValid() {
+	if snapshot.previousIPv4.IsValid() || !profile.ipv6Disabled && snapshot.previousIPv6.IsValid() {
 		if snapshot.previousIPv4.IsValid() {
 			appendGPEncodedOption(&body, "preferred-ip", snapshot.previousIPv4.String())
 		}
-		if !client.options.IPv6Disabled && snapshot.previousIPv6.IsValid() {
+		if !profile.ipv6Disabled && snapshot.previousIPv6.IsValid() {
 			appendGPEncodedOption(&body, "preferred-ipv6", snapshot.previousIPv6.String())
 		}
 		filtered := filterGPOpaqueQuery(snapshot.opaqueQuery, map[string]struct{}{
@@ -193,7 +160,7 @@ func buildGPConfigurationRequest(client *Client, snapshot gpSessionSnapshot) str
 		}
 	} else if snapshot.opaqueQuery != "" {
 		filtered := snapshot.opaqueQuery
-		if client.options.IPv6Disabled {
+		if profile.ipv6Disabled {
 			filtered = filterGPOpaqueQuery(filtered, map[string]struct{}{"preferred-ipv6": {}}, false)
 		}
 		if filtered != "" {
@@ -251,7 +218,7 @@ func classifyGPTunnelHTTPStatus(statusCode int, operation string) error {
 
 func parseGPTunnelConfiguration(
 	ctx context.Context,
-	client *Client,
+	profile *clientProfile,
 	responseBody []byte,
 	authenticatedAddress netip.Addr,
 ) (*gpTunnelConfiguration, error) {
@@ -278,9 +245,9 @@ func parseGPTunnelConfiguration(
 		DPD:        gpDefaultDPDInterval,
 		Keepalive:  gpDefaultDPDInterval,
 	}
-	if client.options.DPDInterval > 0 {
-		result.DPD = client.options.DPDInterval
-		result.Keepalive = client.options.DPDInterval
+	if profile.dpdInterval > 0 {
+		result.DPD = profile.dpdInterval
+		result.Keepalive = profile.dpdInterval
 	}
 	var assignedIPv4Text string
 	var assignedIPv6Text string
@@ -311,22 +278,22 @@ func parseGPTunnelConfiguration(
 		case "ssl-tunnel-url":
 			result.TunnelPath, err = parseGPTunnelPath(value)
 		case "gw-address":
-			if !client.options.NoUDP {
+			if !profile.noUDP {
 				parsedMagic, parseErr := parseGPAddress(value, false, "IPv4 ESP magic address")
 				if parseErr != nil {
-					if client.options.Logger != nil {
-						client.options.Logger.WarnContext(ctx, "Ignoring invalid GlobalProtect IPv4 ESP magic address; using GPST: ", parseErr)
+					if profile.logger != nil {
+						profile.logger.WarnContext(ctx, "Ignoring invalid GlobalProtect IPv4 ESP magic address; using GPST: ", parseErr)
 					}
 				} else {
 					magicIPv4 = parsedMagic
 				}
 			}
 		case "gw-address-v6":
-			if !client.options.NoUDP {
+			if !profile.noUDP {
 				parsedMagic, parseErr := parseGPAddress(value, true, "IPv6 ESP magic address")
 				if parseErr != nil {
-					if client.options.Logger != nil {
-						client.options.Logger.WarnContext(ctx, "Ignoring invalid GlobalProtect IPv6 ESP magic address; using GPST: ", parseErr)
+					if profile.logger != nil {
+						profile.logger.WarnContext(ctx, "Ignoring invalid GlobalProtect IPv6 ESP magic address; using GPST: ", parseErr)
 					}
 				} else {
 					magicIPv6 = parsedMagic
@@ -347,30 +314,30 @@ func parseGPTunnelConfiguration(
 		case "exclude-access-routes", "exclude-access-routes-v6":
 			err = appendGPRoutes(&result.Configuration.ExcludedRoutes, child, strings.HasSuffix(name, "-v6"))
 		case "ipsec":
-			if !client.options.NoUDP {
+			if !profile.noUDP {
 				if rawESP != nil {
 					rawESP.clear()
 					rawESP = nil
 				}
 				parsedESP, parseErr := parseGPRawESP(child)
 				if parseErr != nil {
-					if client.options.Logger != nil {
-						client.options.Logger.WarnContext(ctx, "Ignoring invalid GlobalProtect ESP configuration; using GPST: ", parseErr)
+					if profile.logger != nil {
+						profile.logger.WarnContext(ctx, "Ignoring invalid GlobalProtect ESP configuration; using GPST: ", parseErr)
 					}
 				} else {
 					rawESP = parsedESP
 				}
 			}
 		case "quarantine":
-			if value != "" && value != "no" && client.options.Logger != nil {
-				client.options.Logger.WarnContext(ctx, "tunnel configuration reports quarantine status: ", value)
+			if value != "" && value != "no" && profile.logger != nil {
+				profile.logger.WarnContext(ctx, "tunnel configuration reports quarantine status: ", value)
 			}
 		case "connected-gw-ip", "need-tunnel", "bw-c2s", "bw-s2c", "default-gateway", "default-gateway-v6",
 			"no-direct-access-to-local-network", "ip-address-preferred", "ip-address-v6-preferred", "ipv6-connection", "portal", "user", "error":
 			// /tmp/openconnect/gpst.c:gpst_parse_config_xml() treats these gateway fields as informational and does not install them into tunnel configuration.
 		default:
-			if client.options.Logger != nil {
-				client.options.Logger.WarnContext(ctx, "Ignoring unknown GlobalProtect tunnel configuration tag <", name, ">: ", value)
+			if profile.logger != nil {
+				profile.logger.WarnContext(ctx, "Ignoring unknown GlobalProtect tunnel configuration tag <", name, ">: ", value)
 			}
 		}
 		if err != nil {
@@ -394,7 +361,7 @@ func parseGPTunnelConfiguration(
 		}
 		return nil, markTerminal(err)
 	}
-	if client.options.IPv6Disabled {
+	if profile.ipv6Disabled {
 		assignedIPv6 = netip.Addr{}
 		ipv6Prefix = netip.Prefix{}
 		magicIPv6 = netip.Addr{}
@@ -418,13 +385,13 @@ func parseGPTunnelConfiguration(
 		result.Configuration.AuthenticationExpiration = time.Now().Add(lifetime)
 	}
 	if rawESP != nil {
-		if !client.options.NoUDP && authenticatedAddress.IsValid() {
-			result.ESP = buildGPESPConfiguration(client, ctx, rawESP, authenticatedAddress, assignedIPv4, assignedIPv6, magicIPv4, magicIPv6)
+		if !profile.noUDP && authenticatedAddress.IsValid() {
+			result.ESP = buildGPESPConfiguration(profile, ctx, rawESP, authenticatedAddress, assignedIPv4, assignedIPv6, magicIPv4, magicIPv6)
 		}
 		rawESP.clear()
 	}
 	if configuredMTU == 0 {
-		result.Configuration.MTU = uint32(calculateGPTunnelMTU(client.options.MTU, client.options.BaseMTU, !authenticatedAddress.Is4(), result.ESP))
+		result.Configuration.MTU = uint32(calculateGPTunnelMTU(profile.mtu, profile.baseMTU, !authenticatedAddress.Is4(), result.ESP))
 	} else {
 		minimumMTU := uint64(576)
 		if assignedIPv6.IsValid() {
@@ -438,7 +405,7 @@ func parseGPTunnelConfiguration(
 		}
 		result.Configuration.MTU = uint32(configuredMTU)
 	}
-	result.Configuration = normalizeTunnelConfiguration(result.Configuration, client.options.IPv6Disabled)
+	result.Configuration = normalizeTunnelConfiguration(result.Configuration, profile.ipv6Disabled)
 	return result, nil
 }
 
@@ -671,7 +638,7 @@ func (c *gpRawESPConfiguration) clear() {
 }
 
 func buildGPESPConfiguration(
-	client *Client,
+	profile *clientProfile,
 	ctx context.Context,
 	raw *gpRawESPConfiguration,
 	authenticatedAddress netip.Addr,
@@ -681,8 +648,8 @@ func buildGPESPConfiguration(
 	magicIPv6 netip.Addr,
 ) *gpESPConfiguration {
 	fallback := func(reason any) *gpESPConfiguration {
-		if client.options.Logger != nil {
-			client.options.Logger.WarnContext(ctx, "ESP configuration is unavailable; using GPST: ", reason)
+		if profile.logger != nil {
+			profile.logger.WarnContext(ctx, "ESP configuration is unavailable; using GPST: ", reason)
 		}
 		return nil
 	}

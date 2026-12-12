@@ -29,7 +29,7 @@ type espChannelConfig struct {
 	Logger                       logger.ContextLogger
 	BuildProbe                   func(sequence uint16) ([]byte, error)
 	IsProbeResponse              func(payload []byte) bool
-	Deliver                      func(packetBuffer *buf.Buffer)
+	Deliver                      func(ctx context.Context, packetBuffer *buf.Buffer)
 	ProbeNextHeader              byte
 	AcceptLZO                    bool
 	PreserveKeysOnFailure        bool
@@ -293,7 +293,7 @@ func (c *espChannel) readLoop() {
 			packetBuffer = decompressedPacketBuffer
 		}
 		if c.ready.Load() && c.config.Deliver != nil {
-			c.config.Deliver(packetBuffer)
+			c.config.Deliver(c.ctx, packetBuffer)
 		} else {
 			packetBuffer.Release()
 		}
