@@ -62,9 +62,9 @@ func newNCExternalTNCCRunner(
 		return nil, markTerminal(err)
 	}
 	return &ncExternalTNCCRunner{
-		wrapperPath:     frontend.client.options.TNCC.WrapperPath,
+		wrapperPath:     frontend.tncc.WrapperPath,
 		gatewayHostname: serverURL.Hostname(),
-		localHostname:   frontend.localHostname,
+		localHostname:   frontend.profile.localHostname,
 		certificateHash: certificateHash,
 	}, nil
 }

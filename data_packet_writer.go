@@ -1,141 +1,103 @@
 package openconnect
 
 import (
-	"context"
+	"slices"
 	"sync"
 
 	"github.com/sagernet/sing/common/buf"
 )
 
-type outboundDataPacket struct {
-	session      clientSession
-	packetBuffer *buf.Buffer
-	completion   *outboundDataPacketCompletion
-}
-
-type outboundDataPacketCompletion struct {
+type dataPacketWriter struct {
 	access    sync.Mutex
-	remaining int
-	err       error
+	writable  *sync.Cond
+	available int
+	queue     chan *dataPacketWrite
+	closed    bool
 	done      chan struct{}
 }
 
-func (c *outboundDataPacketCompletion) complete(err error) {
-	c.access.Lock()
-	if c.err == nil && err != nil {
-		c.err = err
-	}
-	c.remaining--
-	if c.remaining == 0 {
-		close(c.done)
-	}
-	c.access.Unlock()
+type dataPacketWrite struct {
+	session clientSession
+	packets []*buf.Buffer
+	result  chan error
 }
 
-func (c *outboundDataPacketCompletion) failed() bool {
-	c.access.Lock()
-	defer c.access.Unlock()
-	return c.err != nil
+func newDataPacketWriter(capacity int) *dataPacketWriter {
+	writer := &dataPacketWriter{
+		available: capacity,
+		queue:     make(chan *dataPacketWrite, capacity),
+	}
+	writer.writable = sync.NewCond(&writer.access)
+	return writer
 }
 
-func (c *outboundDataPacketCompletion) wait() error {
-	<-c.done
-	c.access.Lock()
-	defer c.access.Unlock()
-	return c.err
+func (w *dataPacketWriter) start() {
+	w.done = make(chan struct{})
+	go w.run()
 }
 
-func (c *Client) enqueueOutboundDataPacketBuffers(session clientSession, packetBuffers []*buf.Buffer) error {
-	completion := &outboundDataPacketCompletion{
-		remaining: len(packetBuffers),
-		done:      make(chan struct{}),
-	}
-	packets := make([]outboundDataPacket, len(packetBuffers))
-	for index, packetBuffer := range packetBuffers {
-		packets[index] = outboundDataPacket{
-			session:      session,
-			packetBuffer: packetBuffer,
-			completion:   completion,
+func (w *dataPacketWriter) write(session clientSession, packets []*buf.Buffer) error {
+	request := &dataPacketWrite{session: session, result: make(chan error, 1)}
+	packets = slices.Clone(packets)
+	for len(packets) > 0 {
+		w.access.Lock()
+		for w.available == 0 && !w.closed {
+			w.writable.Wait()
+		}
+		if w.closed {
+			w.access.Unlock()
+			buf.ReleaseMulti(packets)
+			return ErrClientClosed
+		}
+		count := min(w.available, len(packets))
+		w.available -= count
+		request.packets = packets[:count:count]
+		w.queue <- request
+		w.access.Unlock()
+
+		packets = packets[count:]
+		err := <-request.result
+		if err != nil {
+			buf.ReleaseMulti(packets)
+			return err
 		}
 	}
-	enqueued := 0
-	for enqueued < len(packets) {
-		select {
-		case c.outgoingDataPacketSlots <- struct{}{}:
-		case <-c.outgoingDataPacketClosed:
-			failUnqueuedOutboundDataPackets(packets[enqueued:], ErrClientClosed)
-			return completion.wait()
-		}
-		pushed := c.outgoingDataPackets.PushBatch(context.Background(), packets[enqueued:enqueued+1])
-		if pushed == 0 {
-			<-c.outgoingDataPacketSlots
-			failUnqueuedOutboundDataPackets(packets[enqueued:], ErrClientClosed)
-			return completion.wait()
-		}
-		enqueued++
-	}
-	return completion.wait()
+	return nil
 }
 
-func (c *Client) runOutgoingDataPacketWriter() {
-	defer close(c.outgoingDataPacketWriterDone)
-	for {
-		packets := c.outgoingDataPackets.Pop(0)
-		if len(packets) == 0 {
-			if c.outgoingDataPackets.Closed() {
-				return
-			}
-			<-c.outgoingDataPackets.Wake()
-			continue
+func (w *dataPacketWriter) run() {
+	defer close(w.done)
+	for request := range w.queue {
+		w.access.Lock()
+		closed := w.closed
+		w.access.Unlock()
+		var err error
+		if closed {
+			buf.ReleaseMulti(request.packets)
+			err = ErrClientClosed
+		} else {
+			err = request.session.WriteDataPacketBuffers(request.packets)
 		}
-		if c.outgoingDataPackets.Closed() {
-			c.failQueuedOutboundDataPackets(packets, ErrClientClosed)
-			continue
-		}
-		for len(packets) > 0 {
-			completion := packets[0].completion
-			count := 1
-			for count < len(packets) && packets[count].completion == completion {
-				count++
-			}
-			c.writeQueuedOutboundDataPackets(packets[:count])
-			packets = packets[count:]
-		}
+		w.access.Lock()
+		w.available += len(request.packets)
+		w.writable.Broadcast()
+		w.access.Unlock()
+		request.result <- err
 	}
 }
 
-func (c *Client) writeQueuedOutboundDataPackets(packets []outboundDataPacket) {
-	completion := packets[0].completion
-	if completion.failed() {
-		for _, packet := range packets {
-			packet.packetBuffer.Release()
-			completion.complete(nil)
-			<-c.outgoingDataPacketSlots
-		}
-		return
+func (w *dataPacketWriter) stop() {
+	w.access.Lock()
+	if !w.closed {
+		w.closed = true
+		close(w.queue)
+		w.writable.Broadcast()
 	}
-	packetBuffers := make([]*buf.Buffer, len(packets))
-	for index, packet := range packets {
-		packetBuffers[index] = packet.packetBuffer
-	}
-	err := packets[0].session.WriteDataPacketBuffers(packetBuffers)
-	for range packets {
-		completion.complete(err)
-		<-c.outgoingDataPacketSlots
-	}
+	w.access.Unlock()
 }
 
-func (c *Client) failQueuedOutboundDataPackets(packets []outboundDataPacket, err error) {
-	for _, packet := range packets {
-		packet.packetBuffer.Release()
-		packet.completion.complete(err)
-		<-c.outgoingDataPacketSlots
-	}
-}
-
-func failUnqueuedOutboundDataPackets(packets []outboundDataPacket, err error) {
-	for _, packet := range packets {
-		packet.packetBuffer.Release()
-		packet.completion.complete(err)
+func (w *dataPacketWriter) wait() {
+	if w.done != nil {
+		<-w.done
 	}
 }

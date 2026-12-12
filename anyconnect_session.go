@@ -13,6 +13,7 @@ import (
 
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 )
 
 const cstpDisconnectWriteTimeout = 5 * time.Second
@@ -37,7 +38,8 @@ func (s *anyConnectSessionState) Close() error {
 type anyConnectCSTPSession struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
-	client              *Client
+	logger              logger.ContextLogger
+	output              *sessionOutput
 	state               *anyConnectSessionState
 	transport           *cstpConnectedTransport
 	configurationAccess sync.RWMutex
@@ -64,7 +66,8 @@ type anyConnectCSTPSession struct {
 
 func newAnyConnectCSTPSession(
 	ctx context.Context,
-	client *Client,
+	logger logger.ContextLogger,
+	output *sessionOutput,
 	state *anyConnectSessionState,
 	transport *cstpConnectedTransport,
 ) (*anyConnectCSTPSession, error) {
@@ -73,7 +76,8 @@ func newAnyConnectCSTPSession(
 	session := &anyConnectCSTPSession{
 		ctx:                 sessionContext,
 		cancel:              cancel,
-		client:              client,
+		logger:              logger,
+		output:              output,
 		state:               state,
 		transport:           transport,
 		configuration:       cloneTunnelConfiguration(negotiated.Configuration),
@@ -136,7 +140,7 @@ func (s *anyConnectCSTPSession) Start() error {
 	}
 	s.waitGroup.Add(workerCount)
 	s.lifecycleAccess.Unlock()
-	s.client.setActiveTransport(s, TransportCSTP)
+	s.output.setTransport(TransportCSTP)
 	go s.readLoop()
 	go s.timerLoop()
 	if s.dtlsNegotiation != nil {
@@ -169,17 +173,6 @@ func (s *anyConnectCSTPSession) TunnelConfiguration() TunnelConfiguration {
 	s.configurationAccess.RLock()
 	defer s.configurationAccess.RUnlock()
 	return cloneTunnelConfiguration(s.configuration)
-}
-
-func (s *anyConnectCSTPSession) WriteDataPacket(payload []byte) error {
-	return s.WriteDataPackets([][]byte{payload})
-}
-
-func (s *anyConnectCSTPSession) WriteDataPackets(payloads [][]byte) error {
-	if len(payloads) == 0 {
-		return nil
-	}
-	return s.WriteDataPacketBuffers(newPacketBuffersFrom(payloads))
 }
 
 func (s *anyConnectCSTPSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
@@ -231,8 +224,8 @@ func (s *anyConnectCSTPSession) writeDataPacketBuffers(packetBuffers []*buf.Buff
 			compressedPacket, compressionErr := s.deflate.compress(packetBuffer.Bytes())
 			if compressionErr != nil {
 				s.outgoingCompression = anyConnectCompressionNone
-				if s.client.options.Logger != nil {
-					s.client.options.Logger.WarnContext(s.ctx, "deflate compression failed; disabling outgoing compression: ", compressionErr)
+				if s.logger != nil {
+					s.logger.WarnContext(s.ctx, "deflate compression failed; disabling outgoing compression: ", compressionErr)
 				}
 			} else {
 				packetBuffer.Release()
@@ -343,7 +336,7 @@ func (s *anyConnectCSTPSession) readLoop() {
 		case cstpPacketDPDResponse, cstpPacketKeepalive:
 			packetBuffer.Release()
 		case cstpPacketData:
-			s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
+			s.output.deliver(s.ctx, packetBuffer)
 		case cstpPacketDisconnect, cstpPacketTerminate:
 			reason := renderCSTPDisconnectReason(packetBuffer.Bytes())
 			packetBuffer.Release()
@@ -367,13 +360,13 @@ func (s *anyConnectCSTPSession) readLoop() {
 				decompressedPacket, err = decompressAnyConnectStatelessPacket(s.compression, packetBuffer.Bytes(), maximumPayloadSize)
 				packetBuffer.Release()
 				if err != nil {
-					if s.client.options.Logger != nil {
-						s.client.options.Logger.DebugContext(s.ctx, "Ignoring invalid ", s.compression.String(), "-compressed CSTP packet: ", err)
+					if s.logger != nil {
+						s.logger.DebugContext(s.ctx, "Ignoring invalid ", s.compression.String(), "-compressed CSTP packet: ", err)
 					}
 					continue
 				}
 			}
-			s.client.pushIncomingDataPacketContext(s.ctx, decompressedPacket)
+			s.output.deliver(s.ctx, decompressedPacket)
 		default:
 			packetBuffer.Release()
 			s.terminate(E.Extend(ErrProtocolNotSupported, "received unknown CSTP packet type: ", packetType))
@@ -423,9 +416,7 @@ func (s *anyConnectCSTPSession) dtlsLoop(initialResult chan<- error) {
 	for s.ctx.Err() == nil && s.active.Load() {
 		negotiation := *s.dtlsNegotiation
 		negotiation.MTU = s.currentMTU()
-		channel := newAnyConnectDTLS(s.ctx, negotiation, func(packetBuffer *buf.Buffer) {
-			s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
-		})
+		channel := newAnyConnectDTLS(s.ctx, negotiation, s.output.deliver)
 		s.dtlsAccess.Lock()
 		if !s.active.Load() {
 			s.dtlsAccess.Unlock()
@@ -439,9 +430,9 @@ func (s *anyConnectCSTPSession) dtlsLoop(initialResult chan<- error) {
 		dtlsErr := channel.Start()
 		if dtlsErr == nil {
 			s.applyDTLSMTU(channel.DetectedMTU())
-			s.client.setActiveTransport(s, TransportDTLS)
-			if fallbackLogged && s.client.options.Logger != nil {
-				s.client.options.Logger.InfoContext(s.ctx, "DTLS restored")
+			s.output.setTransport(TransportDTLS)
+			if fallbackLogged && s.logger != nil {
+				s.logger.InfoContext(s.ctx, "DTLS restored")
 			}
 			fallbackLogged = false
 		}
@@ -451,12 +442,8 @@ func (s *anyConnectCSTPSession) dtlsLoop(initialResult chan<- error) {
 		}
 		if dtlsErr == nil {
 			retryDelay = clientReconnectInitialBackoff
-			doneErr, open := <-channel.Done()
-			if open {
-				dtlsErr = doneErr
-			} else {
-				dtlsErr = nil
-			}
+			dtlsErr = <-channel.Done()
+			_ = channel.Close()
 		}
 		s.dtlsAccess.Lock()
 		fallbackToCSTP := false
@@ -466,7 +453,7 @@ func (s *anyConnectCSTPSession) dtlsLoop(initialResult chan<- error) {
 		}
 		s.dtlsAccess.Unlock()
 		if fallbackToCSTP {
-			s.client.setActiveTransport(s, TransportCSTP)
+			s.output.setTransport(TransportCSTP)
 		}
 		if s.ctx.Err() != nil || !s.active.Load() {
 			return
@@ -479,15 +466,15 @@ func (s *anyConnectCSTPSession) dtlsLoop(initialResult chan<- error) {
 			retryDelay = clientReconnectInitialBackoff
 			continue
 		}
-		if s.client.options.Logger != nil {
+		if s.logger != nil {
 			if fallbackLogged {
-				s.client.options.Logger.DebugContext(s.ctx, "DTLS retry failed; CSTP remains active: ", dtlsErr)
+				s.logger.DebugContext(s.ctx, "DTLS retry failed; CSTP remains active: ", dtlsErr)
 			} else {
 				fallbackLogged = true
 				if dtlsErr == nil {
-					s.client.options.Logger.WarnContext(s.ctx, "DTLS stopped; retrying while CSTP remains active")
+					s.logger.WarnContext(s.ctx, "DTLS stopped; retrying while CSTP remains active")
 				} else {
-					s.client.options.Logger.WarnContext(s.ctx, "DTLS unavailable; retrying while CSTP remains active: ", dtlsErr)
+					s.logger.WarnContext(s.ctx, "DTLS unavailable; retrying while CSTP remains active: ", dtlsErr)
 				}
 			}
 		}
@@ -538,8 +525,7 @@ func (s *anyConnectCSTPSession) applyDTLSMTU(mtu int) {
 	configuration := cloneTunnelConfiguration(s.configuration)
 	s.configurationAccess.Unlock()
 	if s.ready.Load() {
-		configuration = s.client.setTunnelConfiguration(configuration)
-		s.client.publishTunnelConfigurationEvent(TunnelConfigurationEventPathMTU, configuration)
+		s.output.updateConfiguration(TunnelConfigurationEventPathMTU, configuration)
 	}
 }
 
@@ -550,7 +536,7 @@ func (s *anyConnectCSTPSession) terminate(err error) {
 		s.active.Store(false)
 		s.closed = true
 		s.lifecycleAccess.Unlock()
-		s.client.stopActiveTransport(s)
+		s.output.stop()
 		s.cancel()
 		s.dtlsAccess.Lock()
 		dtlsChannel := s.dtls

@@ -2,20 +2,16 @@ package openconnect
 
 import (
 	"context"
-	"crypto/tls"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 )
 
 const (
@@ -27,48 +23,28 @@ const (
 )
 
 type Client struct {
-	options                      ClientOptions
-	serverURL                    *url.URL
-	tlsConfig                    *tls.Config
-	mcaIdentity                  *mcaIdentity
-	clientCertificateAccess      sync.RWMutex
-	clientCertificateSet         bool
-	selectedClientCertificate    []byte
-	httpClient                   *http.Client
-	httpTransport                *http.Transport
-	frontend                     flavorFrontend
-	authChallengeAccess          sync.Mutex
-	authChallengeUpdated         chan struct{}
-	pendingAuthChallenge         *pendingAuthChallengeState
-	stableCredentials            map[string]string
-	configurationAccess          sync.RWMutex
-	tunnelConfiguration          TunnelConfiguration
-	configurationEventAccess     sync.Mutex
-	configurationEvents          []TunnelConfigurationEvent
-	configurationEventWake       chan struct{}
-	configurationEventStopped    bool
-	activeTransportAccess        sync.Mutex
-	activeTransport              string
-	activeTransportUpdated       chan struct{}
-	incomingDataPackets          *dataPacketQueue[*buf.Buffer]
-	outgoingDataPackets          *dataPacketQueue[outboundDataPacket]
-	outgoingDataPacketSlots      chan struct{}
-	outgoingDataPacketClosed     chan struct{}
-	outgoingDataPacketWriterDone chan struct{}
-	lifecycleAccess              sync.Mutex
-	started                      bool
-	closed                       bool
-	suspended                    atomic.Bool
-	resumed                      chan struct{}
-	terminalError                error
-	currentSession               clientSession
-	publishedSession             clientSession
-	activeTransportSession       clientSession
-	stateChanged                 chan struct{}
-	supervisorCancel             context.CancelFunc
-	supervisorDone               chan struct{}
-	closeOnce                    sync.Once
-	closeErr                     error
+	ctx              context.Context
+	logger           logger.ContextLogger
+	flavor           string
+	reconnectTimeout time.Duration
+	network          *clientNetwork
+	frontend         flavorFrontend
+	auth             *clientAuthentication
+	tunnel           *tunnelPublisher
+	queueLength      int
+	outgoing         *dataPacketWriter
+	lifecycleAccess  sync.Mutex
+	started          bool
+	closed           bool
+	resumed          chan struct{}
+	terminalError    error
+	currentSession   clientSession
+	output           *sessionOutput
+	stateChanged     chan struct{}
+	supervisorCancel context.CancelFunc
+	supervisorDone   chan struct{}
+	closeOnce        sync.Once
+	closeErr         error
 }
 
 func NewClient(options ClientOptions) (*Client, error) {
@@ -123,83 +99,31 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if options.Dialer == nil {
-		options.Dialer = &defaultClientDialer{
-			tcp:       net.Dialer{KeepAlive: -1},
-			udp:       net.Dialer{LocalAddr: &net.UDPAddr{Port: int(options.DTLSLocalPort)}},
-			localPort: options.DTLSLocalPort,
-		}
-	}
 	serverURL, err := parseServerURL(options.Server)
 	if err != nil {
 		return nil, err
 	}
-	tlsConfig, mcaIdentity, err := buildClientTLS(options)
+	network, err := newClientNetwork(options)
 	if err != nil {
 		return nil, err
 	}
-	client := &Client{
-		options:                  options,
-		serverURL:                serverURL,
-		tlsConfig:                tlsConfig,
-		mcaIdentity:              mcaIdentity,
-		clientCertificateSet:     len(tlsConfig.Certificates) > 0 || tlsConfig.GetClientCertificate != nil,
-		authChallengeUpdated:     make(chan struct{}),
-		stableCredentials:        make(map[string]string),
-		configurationEventWake:   make(chan struct{}, 1),
-		activeTransportUpdated:   make(chan struct{}),
-		incomingDataPackets:      newDataPacketQueue[*buf.Buffer](int(options.QueueLength)),
-		outgoingDataPackets:      newDataPacketQueue[outboundDataPacket](int(options.QueueLength)),
-		outgoingDataPacketSlots:  make(chan struct{}, int(options.QueueLength)),
-		outgoingDataPacketClosed: make(chan struct{}),
-		stateChanged:             make(chan struct{}),
-	}
-	wrapTLSClientCertificateSelection(tlsConfig, client.recordTLSClientCertificate)
-	if options.Username != "" {
-		client.stableCredentials[authCacheUsername] = options.Username
-	}
-	if options.Password != "" {
-		client.stableCredentials[authCachePassword] = options.Password
-	}
-	if options.AuthGroup != "" {
-		client.stableCredentials[authCacheAuthGroup] = options.AuthGroup
-	}
-	client.httpClient, client.httpTransport, err = newHTTPClient(client, tlsConfig)
+	frontend, err := newFlavorFrontend(options, serverURL, network)
 	if err != nil {
 		return nil, err
 	}
-	client.frontend, err = newFlavorFrontend(options.Flavor, client)
-	if err != nil {
-		client.httpTransport.CloseIdleConnections()
-		return nil, err
-	}
-	return client, nil
-}
-
-func (c *Client) configuredTLSClientCertificate() bool {
-	return c.clientCertificateSet
-}
-
-func (c *Client) resetTLSClientCertificate() {
-	c.clientCertificateAccess.Lock()
-	c.selectedClientCertificate = nil
-	c.clientCertificateAccess.Unlock()
-}
-
-func (c *Client) recordTLSClientCertificate(certificate *tls.Certificate) {
-	var leafCertificate []byte
-	if certificate != nil && len(certificate.Certificate) > 0 {
-		leafCertificate = append([]byte(nil), certificate.Certificate[0]...)
-	}
-	c.clientCertificateAccess.Lock()
-	c.selectedClientCertificate = leafCertificate
-	c.clientCertificateAccess.Unlock()
-}
-
-func (c *Client) selectedTLSClientCertificateDER() []byte {
-	c.clientCertificateAccess.RLock()
-	defer c.clientCertificateAccess.RUnlock()
-	return append([]byte(nil), c.selectedClientCertificate...)
+	return &Client{
+		ctx:              options.Context,
+		logger:           options.Logger,
+		flavor:           options.Flavor,
+		reconnectTimeout: options.ReconnectTimeout,
+		frontend:         frontend,
+		network:          network,
+		auth:             newClientAuthentication(options),
+		tunnel:           newTunnelPublisher(options),
+		queueLength:      int(options.QueueLength),
+		outgoing:         newDataPacketWriter(int(options.QueueLength)),
+		stateChanged:     make(chan struct{}),
+	}, nil
 }
 
 func validateClientOptions(options ClientOptions) error {
@@ -283,12 +207,6 @@ func validateClientOptions(options ClientOptions) error {
 	return nil
 }
 
-func (c *Client) takeDirectCookie() string {
-	cookie := c.options.Cookie
-	c.options.Cookie = ""
-	return cookie
-}
-
 func cloneClientOptions(options ClientOptions) ClientOptions {
 	options.FormEntries = append([]FormEntry(nil), options.FormEntries...)
 	options.TLSConfig.PeerFingerprints = append([]string(nil), options.TLSConfig.PeerFingerprints...)
@@ -359,16 +277,15 @@ func (c *Client) Start() error {
 		c.lifecycleAccess.Unlock()
 		return ErrClientClosed
 	}
-	supervisorContext, cancelSupervisor := context.WithCancel(c.options.Context)
+	supervisorContext, cancelSupervisor := context.WithCancel(c.ctx)
 	c.supervisorCancel = cancelSupervisor
 	c.supervisorDone = make(chan struct{})
-	c.outgoingDataPacketWriterDone = make(chan struct{})
+	c.outgoing.start()
 	c.started = true
 	c.lifecycleAccess.Unlock()
-	if c.options.OnTunnelConfiguration != nil {
-		go c.runTunnelConfigurationDispatcher()
+	if c.tunnel.onConfiguration != nil {
+		go c.tunnel.dispatch(c.finishSupervisor)
 	}
-	go c.runOutgoingDataPacketWriter()
 	go c.runSupervisor(supervisorContext)
 	return nil
 }
@@ -377,7 +294,7 @@ func (c *Client) RestartSession() {
 	c.lifecycleAccess.Lock()
 	session := c.currentSession
 	c.lifecycleAccess.Unlock()
-	c.httpTransport.CloseIdleConnections()
+	c.network.httpTransport.CloseIdleConnections()
 	if session != nil {
 		session.Fail(E.New("session restart requested"))
 	}
@@ -385,41 +302,39 @@ func (c *Client) RestartSession() {
 
 func (c *Client) Suspend() {
 	c.lifecycleAccess.Lock()
-	if c.suspended.Load() || c.closed {
+	if c.resumed != nil || c.closed {
 		c.lifecycleAccess.Unlock()
 		return
 	}
-	c.suspended.Store(true)
 	c.resumed = make(chan struct{})
-	session := c.publishedSession
+	var session clientSession
+	if c.output != nil {
+		session = c.currentSession
+	}
 	c.lifecycleAccess.Unlock()
-	c.httpTransport.CloseIdleConnections()
+	c.network.httpTransport.CloseIdleConnections()
 	if session != nil {
 		session.Fail(ErrClientSuspended)
 	}
 }
 
 func (c *Client) Resume() {
-	if !c.suspended.Load() {
-		return
-	}
 	c.lifecycleAccess.Lock()
-	if !c.suspended.Load() {
-		c.lifecycleAccess.Unlock()
-		return
+	if c.resumed != nil {
+		close(c.resumed)
+		c.resumed = nil
 	}
-	c.suspended.Store(false)
-	close(c.resumed)
 	c.lifecycleAccess.Unlock()
 }
 
 func (c *Client) WaitReady(ctx context.Context) error {
 	for {
+		transportUpdated := c.ActiveTransportUpdated()
 		c.lifecycleAccess.Lock()
 		stateChanged := c.stateChanged
 		terminalError := c.terminalError
 		closed := c.closed
-		ready := c.currentSession != nil && c.publishedSession == c.currentSession && c.currentSession.Ready()
+		ready := c.output != nil && c.currentSession.Ready()
 		c.lifecycleAccess.Unlock()
 		if terminalError != nil {
 			return terminalError
@@ -434,6 +349,7 @@ func (c *Client) WaitReady(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-stateChanged:
+		case <-transportUpdated:
 		}
 	}
 }
@@ -451,40 +367,52 @@ func (c *Client) ReadDataPacket(ctx context.Context) ([]byte, error) {
 
 // ReadDataPackets transfers ownership of the returned buffers to the caller, which must release each buffer.
 func (c *Client) ReadDataPackets(ctx context.Context) ([]*buf.Buffer, error) {
-	return c.readDataPackets(ctx, 0)
+	first, incoming, err := c.readDataPacket(ctx)
+	if err != nil {
+		return nil, err
+	}
+	packets := make([]*buf.Buffer, 1, 1+len(incoming))
+	packets[0] = first
+	for len(packets) < cap(packets) {
+		select {
+		case packet := <-incoming:
+			packets = append(packets, packet)
+		default:
+			return packets, nil
+		}
+	}
+	return packets, nil
 }
 
 // ReadDataPacketBuffer transfers ownership of the returned buffer to the caller, which must release it.
 func (c *Client) ReadDataPacketBuffer(ctx context.Context) (*buf.Buffer, error) {
-	packetBuffers, err := c.readDataPackets(ctx, 1)
-	if err != nil {
-		return nil, err
-	}
-	return packetBuffers[0], nil
+	packet, _, err := c.readDataPacket(ctx)
+	return packet, err
 }
 
-func (c *Client) readDataPackets(ctx context.Context, maximumPackets int) ([]*buf.Buffer, error) {
+func (c *Client) readDataPacket(ctx context.Context) (*buf.Buffer, <-chan *buf.Buffer, error) {
 	for {
 		c.lifecycleAccess.Lock()
 		stateChanged := c.stateChanged
 		terminalError := c.terminalError
 		closed := c.closed
+		var incoming <-chan *buf.Buffer
+		if c.output != nil {
+			incoming = c.output.incoming
+		}
 		c.lifecycleAccess.Unlock()
 		if terminalError != nil {
-			return nil, terminalError
+			return nil, nil, terminalError
 		}
 		if closed {
-			return nil, ErrClientClosed
-		}
-		packetBuffers := c.incomingDataPackets.Pop(maximumPackets)
-		if len(packetBuffers) > 0 {
-			return packetBuffers, nil
+			return nil, nil, ErrClientClosed
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		case <-stateChanged:
-		case <-c.incomingDataPackets.Wake():
+		case packet := <-incoming:
+			return packet, incoming, nil
 		}
 	}
 }
@@ -512,93 +440,11 @@ func (c *Client) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
 		buf.ReleaseMulti(packetBuffers)
 		return ErrDataChannelNotReady
 	}
-	return c.enqueueOutboundDataPacketBuffers(session, packetBuffers)
+	return c.outgoing.write(session, packetBuffers)
 }
 
 func (c *Client) Ready() bool {
 	return c.readySession() != nil
-}
-
-func (c *Client) TunnelConfiguration() TunnelConfiguration {
-	c.configurationAccess.RLock()
-	defer c.configurationAccess.RUnlock()
-	return cloneTunnelConfiguration(c.tunnelConfiguration)
-}
-
-func (c *Client) setTunnelConfiguration(configuration TunnelConfiguration) TunnelConfiguration {
-	configuration = normalizeTunnelConfiguration(configuration, c.options.IPv6Disabled)
-	c.configurationAccess.Lock()
-	c.tunnelConfiguration = configuration
-	c.configurationAccess.Unlock()
-	return configuration
-}
-
-func (c *Client) publishTunnelConfigurationEvent(reason TunnelConfigurationEventReason, configuration TunnelConfiguration) {
-	if c.options.OnTunnelConfiguration == nil {
-		return
-	}
-	c.configurationEventAccess.Lock()
-	if !c.configurationEventStopped {
-		c.configurationEvents = append(c.configurationEvents, TunnelConfigurationEvent{
-			Reason:        reason,
-			Configuration: cloneTunnelConfiguration(configuration),
-		})
-	}
-	c.configurationEventAccess.Unlock()
-	select {
-	case c.configurationEventWake <- struct{}{}:
-	default:
-	}
-}
-
-func (c *Client) runTunnelConfigurationDispatcher() {
-	for {
-		c.configurationEventAccess.Lock()
-		if c.configurationEventStopped {
-			c.configurationEvents = nil
-			c.configurationEventAccess.Unlock()
-			return
-		}
-		if len(c.configurationEvents) == 0 {
-			c.configurationEventAccess.Unlock()
-			<-c.configurationEventWake
-			continue
-		}
-		event := c.configurationEvents[0]
-		c.configurationEvents[0] = TunnelConfigurationEvent{}
-		c.configurationEvents = c.configurationEvents[1:]
-		c.configurationEventAccess.Unlock()
-		err := c.options.OnTunnelConfiguration(event)
-		if err == nil {
-			continue
-		}
-		failure := E.Errors(errTunnelConfiguration, E.Cause(err, "apply openconnect tunnel configuration"))
-		c.configurationEventAccess.Lock()
-		c.configurationEventStopped = true
-		c.configurationEvents = nil
-		c.configurationEventAccess.Unlock()
-		c.lifecycleAccess.Lock()
-		session := c.currentSession
-		c.lifecycleAccess.Unlock()
-		c.setTerminalError(failure)
-		if session != nil {
-			session.Fail(failure)
-		}
-		return
-	}
-}
-
-func (c *Client) pushIncomingDataPacketContext(ctx context.Context, packetBuffer *buf.Buffer) {
-	if packetBuffer == nil {
-		return
-	}
-	if packetBuffer.IsEmpty() {
-		packetBuffer.Release()
-		return
-	}
-	if c.incomingDataPackets.PushBatch(ctx, []*buf.Buffer{packetBuffer}) == 0 {
-		packetBuffer.Release()
-	}
 }
 
 func (c *Client) DroppedIncomingDataPackets() uint64 {
@@ -609,40 +455,17 @@ func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.lifecycleAccess.Lock()
 		c.closed = true
-		c.activeTransportSession = nil
-		c.setActiveTransportWithLifecycleLocked("")
+		c.tunnel.close()
 		if c.supervisorCancel != nil {
 			c.supervisorCancel()
 		}
 		session := c.currentSession
 		supervisorDone := c.supervisorDone
-		outgoingDataPacketWriterDone := c.outgoingDataPacketWriterDone
 		c.signalStateChangedLocked()
 		c.lifecycleAccess.Unlock()
-		c.incomingDataPackets.Close()
-		c.outgoingDataPackets.Close()
-		close(c.outgoingDataPacketClosed)
-		c.configurationEventAccess.Lock()
-		c.configurationEventStopped = true
-		c.configurationEvents = nil
-		c.configurationEventAccess.Unlock()
-		select {
-		case c.configurationEventWake <- struct{}{}:
-		default:
-		}
-
-		c.authChallengeAccess.Lock()
-		pending := c.pendingAuthChallenge
-		c.pendingAuthChallenge = nil
-		c.signalAuthChallengeUpdatedLocked()
-		c.authChallengeAccess.Unlock()
-		if pending != nil && pending.cancel != nil {
-			cancelErr := pending.cancel()
-			if cancelErr != nil {
-				c.closeErr = E.Append(c.closeErr, cancelErr, func(cause error) error {
-					return E.Cause(cause, "cancel openconnect authentication continuation")
-				})
-			}
+		c.outgoing.stop()
+		if err := c.auth.close(); err != nil {
+			c.closeErr = E.Errors(c.closeErr, err)
 		}
 		if session != nil {
 			sessionCloseErr := session.Close()
@@ -655,11 +478,8 @@ func (c *Client) Close() error {
 		if supervisorDone != nil {
 			<-supervisorDone
 		}
-		if outgoingDataPacketWriterDone != nil {
-			<-outgoingDataPacketWriterDone
-		}
-		c.httpTransport.CloseIdleConnections()
-		c.incomingDataPackets.Drain((*buf.Buffer).Release)
+		c.outgoing.wait()
+		c.network.httpTransport.CloseIdleConnections()
 	})
 	return c.closeErr
 }

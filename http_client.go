@@ -1,18 +1,11 @@
 package openconnect
 
 import (
-	"context"
-	"crypto/tls"
-	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"strings"
 
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
-
-	"golang.org/x/net/publicsuffix"
 )
 
 func parseServerURL(server string) (*url.URL, error) {
@@ -35,31 +28,18 @@ func parseServerURL(server string) (*url.URL, error) {
 	return serverURL, nil
 }
 
-func newHTTPClient(client *Client, tlsConfig *tls.Config) (*http.Client, *http.Transport, error) {
-	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
-	if err != nil {
-		return nil, nil, E.Cause(err, "create openconnect cookie jar")
-	}
-	transportTLSConfig := tlsConfig.Clone()
-	transportTLSConfig.NextProtos = []string{"http/1.1"}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
-			return client.options.Dialer.DialContext(ctx, network, M.ParseSocksaddr(address))
-		},
-		ForceAttemptHTTP2: false,
-		TLSClientConfig:   transportTLSConfig,
-		DisableKeepAlives: client.options.HTTPKeepAliveDisabled,
+func (n *clientNetwork) newHTTPClient(transport *http.Transport, jar http.CookieJar) *http.Client {
+	var roundTripper http.RoundTripper = transport
+	if n.oidcToken != "" {
+		roundTripper = &oidcBearerRoundTripper{base: transport, token: n.oidcToken}
 	}
 	return &http.Client{
-		Transport: client.wrapHTTPTransport(transport),
+		Transport: roundTripper,
 		Jar:       jar,
-		CheckRedirect: func(request *http.Request, previousRequests []*http.Request) error {
-			if len(previousRequests) >= 10 {
-				return E.New("HTTP redirect limit exceeded")
-			}
-			return validateHTTPSRequestURL(request.URL)
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
-	}, transport, nil
+	}
 }
 
 func validateHTTPSRequestURL(requestURL *url.URL) error {

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -117,92 +118,143 @@ type authenticationResponse struct {
 	BrowserResult *BrowserResult
 }
 
-type pendingAuthChallengeState struct {
-	challenge AuthChallenge
-	validate  func(response AuthResponse) error
-	complete  func(response AuthResponse)
-	cancel    func() error
-	canceled  atomic.Bool
+type authChallenges struct {
+	access  sync.Mutex
+	pending *pendingAuthChallenge
+	updated chan struct{}
+}
+
+type pendingAuthChallenge struct {
+	challenge         AuthChallenge
+	browserMode       browserAuthenticationMode
+	response          chan AuthResponse
+	closeContinuation func() error
 }
 
 var authChallengeIdentifier atomic.Uint64
 
-func newAuthChallengeID() string {
-	return strconv.FormatUint(authChallengeIdentifier.Add(1), 10)
-}
-
 func (c *Client) PendingAuthChallenge() *AuthChallenge {
-	c.authChallengeAccess.Lock()
-	defer c.authChallengeAccess.Unlock()
-	if c.pendingAuthChallenge == nil {
+	challenges := &c.auth.challenges
+	challenges.access.Lock()
+	defer challenges.access.Unlock()
+	if challenges.pending == nil {
 		return nil
 	}
-	challenge := cloneAuthChallenge(c.pendingAuthChallenge.challenge)
+	challenge := cloneAuthChallenge(challenges.pending.challenge)
 	return &challenge
 }
 
 func (c *Client) AuthChallengeUpdated() <-chan struct{} {
-	c.authChallengeAccess.Lock()
-	defer c.authChallengeAccess.Unlock()
-	return c.authChallengeUpdated
+	challenges := &c.auth.challenges
+	challenges.access.Lock()
+	defer challenges.access.Unlock()
+	return challenges.updated
 }
 
 func (c *Client) CompleteAuthChallenge(id string, response AuthResponse) error {
 	response = cloneAuthResponse(response)
-	c.authChallengeAccess.Lock()
-	pending := c.pendingAuthChallenge
+	challenges := &c.auth.challenges
+	challenges.access.Lock()
+	defer challenges.access.Unlock()
+	pending := challenges.pending
 	if pending == nil || pending.challenge.ID != id {
-		c.authChallengeAccess.Unlock()
 		return ErrNoPendingAuthChallenge
 	}
-	if pending.complete == nil {
-		c.authChallengeAccess.Unlock()
-		return ErrAuthChallengeNotAnswerable
-	}
-	validate := pending.validate
-	c.authChallengeAccess.Unlock()
-	if validate != nil {
-		err := validate(response)
-		if err != nil {
+	if pending.challenge.Browser != nil {
+		if err := validateBrowserResponse(pending.challenge.Browser, pending.browserMode, response); err != nil {
+			return err
+		}
+	} else {
+		if response.Form == nil || response.Browser != nil {
+			return ErrInvalidAuthResponse
+		}
+		if err := validateAuthFormValues(pending.challenge.Form.Fields, response.Form.Values); err != nil {
 			return err
 		}
 	}
-	c.authChallengeAccess.Lock()
-	if c.pendingAuthChallenge != pending || pending.challenge.ID != id {
-		c.authChallengeAccess.Unlock()
-		return ErrNoPendingAuthChallenge
-	}
-	c.pendingAuthChallenge = nil
-	c.signalAuthChallengeUpdatedLocked()
-	c.authChallengeAccess.Unlock()
-	pending.complete(response)
+	challenges.setPendingLocked(nil)
+	pending.response <- response
 	return nil
 }
 
 func (c *Client) CancelAuthChallenge(id string) error {
-	c.authChallengeAccess.Lock()
-	pending := c.pendingAuthChallenge
+	challenges := &c.auth.challenges
+	challenges.access.Lock()
+	pending := challenges.pending
 	if pending == nil || pending.challenge.ID != id {
-		c.authChallengeAccess.Unlock()
+		challenges.access.Unlock()
 		return ErrNoPendingAuthChallenge
 	}
-	c.pendingAuthChallenge = nil
-	c.signalAuthChallengeUpdatedLocked()
-	c.authChallengeAccess.Unlock()
-	if pending.cancel != nil {
-		err := pending.cancel()
-		if err != nil {
-			return E.Cause(err, "cancel openconnect authentication continuation")
-		}
+	challenges.setPendingLocked(nil)
+	challenges.access.Unlock()
+	return pending.cancel()
+}
+
+func (a *clientAuthentication) close() error {
+	a.challenges.access.Lock()
+	pending := a.challenges.pending
+	a.challenges.setPendingLocked(nil)
+	a.challenges.access.Unlock()
+	if pending != nil {
+		return pending.cancel()
 	}
 	return nil
 }
 
-func (c *Client) awaitAuthChallenge(ctx context.Context, request authenticationRequest, continuation authContinuation) (authenticationResponse, error) {
-	if c.options.Flavor == FlavorAnyConnect && c.options.PasswordAuthenticationDisabled {
-		return authenticationResponse{}, markTerminal(E.Errors(ErrAuthenticationFailed, E.New("server requested an authentication form while password authentication is disabled")))
+func (p *pendingAuthChallenge) cancel() error {
+	close(p.response)
+	if err := p.closeContinuation(); err != nil {
+		return E.Cause(err, "cancel openconnect authentication continuation")
 	}
-	c.clearStableCredentials(request.ClearCacheKeys...)
+	return nil
+}
+
+func (c *authChallenges) setPendingLocked(pending *pendingAuthChallenge) {
+	c.pending = pending
+	close(c.updated)
+	c.updated = make(chan struct{})
+}
+
+func (c *authChallenges) wait(ctx context.Context, challenge AuthChallenge, closeContinuation func() error) (AuthResponse, error) {
+	pending := &pendingAuthChallenge{
+		challenge:         challenge,
+		response:          make(chan AuthResponse, 1),
+		closeContinuation: closeContinuation,
+	}
+	if challenge.Browser != nil {
+		mode, err := validateBrowserRequest(challenge.Browser)
+		if err != nil {
+			return AuthResponse{}, markTerminal(err)
+		}
+		pending.browserMode = mode
+	}
+	pending.challenge.ID = strconv.FormatUint(authChallengeIdentifier.Add(1), 10)
+	c.access.Lock()
+	c.setPendingLocked(pending)
+	c.access.Unlock()
+	select {
+	case <-ctx.Done():
+		c.access.Lock()
+		if c.pending == pending {
+			c.setPendingLocked(nil)
+		}
+		c.access.Unlock()
+		return AuthResponse{}, ctx.Err()
+	case response, open := <-pending.response:
+		if !open {
+			return AuthResponse{}, ErrAuthChallengeCanceled
+		}
+		return response, nil
+	}
+}
+
+func (a *clientAuthentication) answerRequest(ctx context.Context, request authenticationRequest, closeContinuation func() error) (*authenticationResponse, error) {
+	if a.formsDisabled {
+		return nil, markTerminal(E.Errors(ErrAuthenticationFailed, E.New("server requested an authentication form while password authentication is disabled")))
+	}
+	for _, key := range request.ClearCacheKeys {
+		delete(a.credentials, key)
+	}
 	values := make(map[string]string, len(request.Fields))
 	visibleFields := make([]AuthFormField, 0, len(request.Fields))
 	seenKeys := make(map[string]struct{}, len(request.Fields))
@@ -214,25 +266,25 @@ func (c *Client) awaitAuthChallenge(ctx context.Context, request authenticationR
 		}
 		_, exists := seenKeys[field.SubmissionKey]
 		if exists {
-			return authenticationResponse{}, markTerminal(E.New("duplicate openconnect authentication submission key: ", field.SubmissionKey))
+			return nil, markTerminal(E.New("duplicate openconnect authentication submission key: ", field.SubmissionKey))
 		}
 		seenKeys[field.SubmissionKey] = struct{}{}
-		fieldValue, automatic := c.prefillAuthField(request.FormID, *field)
-		if field.Automatic != nil {
-			automatic = true
-		}
-		promote := false
-		entry, loaded := c.formEntry(request.FormID, field.SubmissionKey, field.Name)
-		if loaded {
-			if entry.Promote {
-				promote = true
-			} else {
-				fieldValue = entry.Value
+		fieldValue := field.Value
+		automatic := field.Automatic != nil
+		if field.CacheKey != "" {
+			if value, cached := a.credentials[field.CacheKey]; cached {
+				fieldValue = value
 				automatic = true
 			}
 		}
+		entry, loaded := a.formEntry(request.FormID, field.SubmissionKey, field.Name)
+		promote := loaded && entry.Promote
+		if loaded && !promote {
+			fieldValue = entry.Value
+			automatic = true
+		}
 		if field.Kind == authFormFieldToken && field.Automatic == nil && fieldValue == "" {
-			return authenticationResponse{}, markTerminal(E.New("token field has no automatic token generator: ", field.Name))
+			return nil, markTerminal(E.New("token field has no automatic token generator: ", field.Name))
 		}
 		if (field.Kind == authFormFieldHidden && !promote) || field.Kind == authFormFieldToken {
 			if field.Automatic == nil {
@@ -245,7 +297,7 @@ func (c *Client) awaitAuthChallenge(ctx context.Context, request authenticationR
 			kind = AuthFormFieldText
 		}
 		if kind != AuthFormFieldText && kind != AuthFormFieldPassword && kind != AuthFormFieldSelect {
-			return authenticationResponse{}, markTerminal(E.New("unsupported openconnect authentication field kind: ", kind))
+			return nil, markTerminal(E.New("unsupported openconnect authentication field kind: ", kind))
 		}
 		if kind == AuthFormFieldSelect && automatic && !authFormChoiceContains(field.Options, fieldValue) {
 			automatic = false
@@ -264,137 +316,46 @@ func (c *Client) awaitAuthChallenge(ctx context.Context, request authenticationR
 			Options:       append([]AuthFormChoice(nil), field.Options...),
 		})
 	}
-	evaluateAutomaticFields := func() error {
-		for i := range request.Fields {
-			field := &request.Fields[i]
-			if field.Automatic == nil {
-				continue
-			}
-			value, err := field.Automatic(ctx)
-			if err != nil {
-				return err
-			}
-			values[field.SubmissionKey] = value
+	response := &authenticationResponse{Values: values}
+	if request.Browser != nil || len(request.Fields) == 0 || !allVisibleFieldsAutomatic {
+		challenge := AuthChallenge{
+			Banner:  request.Banner,
+			Message: request.Message,
+			Error:   request.Error,
+			Browser: request.Browser,
 		}
-		return nil
-	}
-	if request.Browser != nil {
-		browserMode, browserModeErr := validateBrowserRequest(request.Browser)
-		if browserModeErr != nil {
-			return authenticationResponse{}, markTerminal(browserModeErr)
+		if request.Browser == nil {
+			challenge.Form = &AuthForm{Fields: visibleFields}
 		}
-		responseChannel := make(chan AuthResponse, 1)
-		cancelChannel := make(chan struct{})
-		state := &pendingAuthChallengeState{
-			challenge: AuthChallenge{
-				ID:      newAuthChallengeID(),
-				Banner:  request.Banner,
-				Message: request.Message,
-				Error:   request.Error,
-				Browser: cloneBrowserRequest(request.Browser),
-			},
-			validate: func(response AuthResponse) error {
-				return validateBrowserResponse(request.Browser, browserMode, response)
-			},
-			complete: func(response AuthResponse) {
-				responseChannel <- response
-			},
-		}
-		state.cancel = func() error {
-			state.canceled.Store(true)
-			close(cancelChannel)
-			return continuation.Close()
-		}
-		c.publishAuthChallenge(state)
-		select {
-		case <-ctx.Done():
-			c.clearAuthChallenge(state)
-			return authenticationResponse{}, ctx.Err()
-		case <-cancelChannel:
-			return authenticationResponse{}, ErrAuthChallengeCanceled
-		case continuationErr, open := <-continuation.Done():
-			c.clearAuthChallenge(state)
-			if state.canceled.Load() {
-				return authenticationResponse{}, ErrAuthChallengeCanceled
-			}
-			if open && continuationErr != nil {
-				return authenticationResponse{}, continuationErr
-			}
-			return authenticationResponse{}, markTerminal(E.New("authentication continuation closed while a browser challenge was pending"))
-		case response := <-responseChannel:
-			err := evaluateAutomaticFields()
-			if err != nil {
-				return authenticationResponse{}, err
-			}
-			return authenticationResponse{Values: values, BrowserResult: response.Browser}, nil
-		}
-	}
-	if len(request.Fields) > 0 && (len(visibleFields) == 0 || allVisibleFieldsAutomatic) {
-		err := evaluateAutomaticFields()
+		reply, err := a.challenges.wait(ctx, challenge, closeContinuation)
 		if err != nil {
-			return authenticationResponse{}, err
+			return nil, err
 		}
-		return authenticationResponse{Values: values}, nil
-	}
-	responseChannel := make(chan map[string]string, 1)
-	cancelChannel := make(chan struct{})
-	challenge := AuthChallenge{
-		ID:      newAuthChallengeID(),
-		Banner:  request.Banner,
-		Message: request.Message,
-		Error:   request.Error,
-		Form:    &AuthForm{Fields: visibleFields},
-	}
-	state := &pendingAuthChallengeState{
-		challenge: challenge,
-		validate: func(response AuthResponse) error {
-			if response.Form == nil || response.Browser != nil {
-				return ErrInvalidAuthResponse
-			}
-			return validateAuthFormValues(visibleFields, response.Form.Values)
-		},
-		complete: func(response AuthResponse) {
-			responseChannel <- response.Form.Values
-		},
-	}
-	state.cancel = func() error {
-		state.canceled.Store(true)
-		close(cancelChannel)
-		return continuation.Close()
-	}
-	c.publishAuthChallenge(state)
-	select {
-	case <-ctx.Done():
-		c.clearAuthChallenge(state)
-		return authenticationResponse{}, ctx.Err()
-	case <-cancelChannel:
-		return authenticationResponse{}, ErrAuthChallengeCanceled
-	case continuationErr, open := <-continuation.Done():
-		c.clearAuthChallenge(state)
-		if state.canceled.Load() {
-			return authenticationResponse{}, ErrAuthChallengeCanceled
-		}
-		if open && continuationErr != nil {
-			return authenticationResponse{}, continuationErr
-		}
-		return authenticationResponse{}, markTerminal(E.New("authentication continuation closed while a form was pending"))
-	case responseValues := <-responseChannel:
-		for _, field := range request.Fields {
-			value, exists := responseValues[field.SubmissionKey]
-			if !exists {
-				continue
-			}
-			values[field.SubmissionKey] = value
-			if field.CacheKey != "" {
-				c.storeStableCredential(field.CacheKey, value)
+		response.BrowserResult = reply.Browser
+		if reply.Form != nil {
+			for _, field := range request.Fields {
+				value, exists := reply.Form.Values[field.SubmissionKey]
+				if !exists {
+					continue
+				}
+				values[field.SubmissionKey] = value
+				if field.CacheKey != "" {
+					a.credentials[field.CacheKey] = value
+				}
 			}
 		}
-		err := evaluateAutomaticFields()
+	}
+	for _, field := range request.Fields {
+		if field.Automatic == nil {
+			continue
+		}
+		value, err := field.Automatic(ctx)
 		if err != nil {
-			return authenticationResponse{}, err
+			return nil, err
 		}
-		return authenticationResponse{Values: values}, nil
+		values[field.SubmissionKey] = value
 	}
+	return response, nil
 }
 
 func validateBrowserRequest(request *BrowserRequest) (browserAuthenticationMode, error) {
@@ -533,72 +494,18 @@ func containsFold(values []string, target string) bool {
 	return false
 }
 
-func (c *Client) prefillAuthField(formID string, field authenticationRequestField) (string, bool) {
-	entry, loaded := c.formEntry(formID, field.SubmissionKey, field.Name)
-	if loaded && !entry.Promote {
-		return entry.Value, true
-	}
-	if field.CacheKey != "" {
-		c.authChallengeAccess.Lock()
-		value, exists := c.stableCredentials[field.CacheKey]
-		c.authChallengeAccess.Unlock()
-		if exists {
-			return value, true
-		}
-	}
-	return field.Value, false
-}
-
-func (c *Client) formEntry(formID string, submissionKey string, name string) (FormEntry, bool) {
-	for _, entry := range slices.Backward(c.options.FormEntries) {
+func (a *clientAuthentication) formEntry(formID string, submissionKey string, name string) (FormEntry, bool) {
+	for _, entry := range slices.Backward(a.formEntries) {
 		if entry.SubmissionKey != "" && entry.SubmissionKey == submissionKey {
 			return entry, true
 		}
 	}
-	for _, entry := range slices.Backward(c.options.FormEntries) {
+	for _, entry := range slices.Backward(a.formEntries) {
 		if entry.SubmissionKey == "" && entry.FormID == formID && entry.Name == name {
 			return entry, true
 		}
 	}
 	return FormEntry{}, false
-}
-
-func (c *Client) storeStableCredential(key string, value string) {
-	c.authChallengeAccess.Lock()
-	c.stableCredentials[key] = value
-	c.authChallengeAccess.Unlock()
-}
-
-func (c *Client) clearStableCredentials(keys ...string) {
-	if len(keys) == 0 {
-		return
-	}
-	c.authChallengeAccess.Lock()
-	for _, key := range keys {
-		delete(c.stableCredentials, key)
-	}
-	c.authChallengeAccess.Unlock()
-}
-
-func (c *Client) publishAuthChallenge(state *pendingAuthChallengeState) {
-	c.authChallengeAccess.Lock()
-	c.pendingAuthChallenge = state
-	c.signalAuthChallengeUpdatedLocked()
-	c.authChallengeAccess.Unlock()
-}
-
-func (c *Client) clearAuthChallenge(state *pendingAuthChallengeState) {
-	c.authChallengeAccess.Lock()
-	if c.pendingAuthChallenge == state {
-		c.pendingAuthChallenge = nil
-		c.signalAuthChallengeUpdatedLocked()
-	}
-	c.authChallengeAccess.Unlock()
-}
-
-func (c *Client) signalAuthChallengeUpdatedLocked() {
-	close(c.authChallengeUpdated)
-	c.authChallengeUpdated = make(chan struct{})
 }
 
 func cloneAuthChallenge(challenge AuthChallenge) AuthChallenge {
@@ -629,7 +536,7 @@ func cloneBrowserRequest(request *BrowserRequest) *BrowserRequest {
 func cloneAuthResponse(response AuthResponse) AuthResponse {
 	if response.Form != nil {
 		form := *response.Form
-		form.Values = cloneStringMap(form.Values)
+		form.Values = maps.Clone(form.Values)
 		response.Form = &form
 	}
 	if response.Browser != nil {
@@ -671,13 +578,4 @@ func authFormChoiceContains(choices []AuthFormChoice, value string) bool {
 		}
 	}
 	return false
-}
-
-func cloneStringMap(values map[string]string) map[string]string {
-	if values == nil {
-		return nil
-	}
-	cloned := make(map[string]string, len(values))
-	maps.Copy(cloned, values)
-	return cloned
 }

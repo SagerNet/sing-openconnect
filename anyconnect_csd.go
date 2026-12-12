@@ -23,11 +23,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 
 	"golang.org/x/net/publicsuffix"
 )
@@ -81,80 +79,52 @@ func (a *anyConnectAuthentication) runHostScan(ctx context.Context) error {
 		return markTerminal(E.Cause(err, "replace AnyConnect authentication cookie jar for CSD"))
 	}
 	// Upstream handle_auth_form removes every authentication cookie before starting CSD.
-	a.frontend.authenticationClient.Jar = authenticationJar
-	a.frontend.client.httpClient.Jar = authenticationJar
+	a.httpClient.Jar = authenticationJar
 	hostScanJar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	if err != nil {
 		return markTerminal(E.Cause(err, "create AnyConnect CSD cookie jar"))
 	}
-	hostScanTransport := a.frontend.client.httpTransport.Clone()
-	defer hostScanTransport.CloseIdleConnections()
-	var hostScanAddressAccess sync.Mutex
-	hostScanAddress := a.authenticatedAddress
-	hostScanHost := a.currentURL.Hostname()
-	hostScanTransport.DialContext = func(dialContext context.Context, network string, address string) (net.Conn, error) {
-		destination := M.ParseSocksaddr(address)
-		destinationHost, destinationPort, splitErr := net.SplitHostPort(address)
-		pinDestination := splitErr == nil && strings.EqualFold(destinationHost, hostScanHost)
-		hostScanAddressAccess.Lock()
-		pinnedAddress := hostScanAddress
-		hostScanAddressAccess.Unlock()
-		if pinDestination && pinnedAddress.IsValid() {
-			parsedPort, parseErr := strconv.ParseUint(destinationPort, 10, 16)
-			if parseErr != nil {
-				return nil, E.Cause(parseErr, "parse AnyConnect CSD destination port")
-			}
-			destination = M.ParseSocksaddrHostPort(pinnedAddress.String(), uint16(parsedPort))
-		}
-		conn, dialErr := a.frontend.client.options.Dialer.DialContext(dialContext, network, destination)
-		if dialErr != nil {
-			return nil, dialErr
-		}
-		if pinDestination && !pinnedAddress.IsValid() {
-			remoteAddress := a.frontend.client.connectionPeerAddress(conn)
-			if remoteAddress.IsValid() {
-				hostScanAddressAccess.Lock()
-				if !hostScanAddress.IsValid() {
-					hostScanAddress = remoteAddress
-				}
-				hostScanAddressAccess.Unlock()
-			}
-		}
-		return conn, nil
-	}
-	hostScanClient := &http.Client{
-		Transport: a.frontend.client.wrapHTTPTransport(hostScanTransport),
-		Jar:       hostScanJar,
-		CheckRedirect: func(request *http.Request, previous []*http.Request) error {
-			if len(previous) >= anyConnectMaximumRedirects {
-				return markTerminal(E.New("CSD exceeded ", anyConnectMaximumRedirects, " redirects"))
-			}
-			return validateAnyConnectHostScanURL(request.URL)
-		},
-	}
-	if a.frontend.client.options.CSD != nil && a.frontend.client.options.CSD.WrapperPath != "" {
+	useWrapper := a.frontend.profile.csd != nil && a.frontend.profile.csd.WrapperPath != ""
+	if useWrapper {
 		err = a.runAnyConnectHostScanWrapper(ctx, baseURL)
-		hostScanAddressAccess.Lock()
-		if a.authenticatedAddress.IsValid() {
-			hostScanAddress = a.authenticatedAddress
+		if err != nil {
+			return err
 		}
-		hostScanAddressAccess.Unlock()
-	} else {
-		err = a.runBuiltInAnyConnectHostScan(ctx, hostScanClient)
-		hostScanAddressAccess.Lock()
-		if hostScanAddress.IsValid() {
-			a.authenticatedAddress = hostScanAddress
-		}
-		hostScanAddressAccess.Unlock()
 	}
-	if err != nil {
-		return err
+	hostScanTransport := a.frontend.profile.network.httpTransport.Clone()
+	defer hostScanTransport.CloseIdleConnections()
+	peer := &pinnedPeer{address: a.authenticatedAddress}
+	hostScanHost := a.currentURL.Hostname()
+	hostScanTransport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, portText, err := net.SplitHostPort(address)
+		if err != nil || !strings.EqualFold(host, hostScanHost) {
+			return a.frontend.profile.network.httpTransport.DialContext(ctx, network, address)
+		}
+		port, err := strconv.ParseUint(portText, 10, 16)
+		if err != nil {
+			return nil, E.Cause(err, "parse AnyConnect CSD destination port")
+		}
+		return a.frontend.profile.network.dialPinned(ctx, network, host, uint16(port), peer)
+	}
+	hostScanClient := a.frontend.profile.network.newHTTPClient(hostScanTransport, hostScanJar)
+	hostScanClient.CheckRedirect = func(request *http.Request, previous []*http.Request) error {
+		if len(previous) >= anyConnectMaximumRedirects {
+			return markTerminal(E.New("CSD exceeded ", anyConnectMaximumRedirects, " redirects"))
+		}
+		return validateAnyConnectHostScanURL(request.URL)
+	}
+	if !useWrapper {
+		err = a.runBuiltInAnyConnectHostScan(ctx, hostScanClient)
+		if err != nil {
+			return err
+		}
+		a.authenticatedAddress = peer.load()
 	}
 	err = setAnyConnectHostScanCookie(hostScanJar, waitURL, state.Token)
 	if err != nil {
 		return err
 	}
-	err = setAnyConnectHostScanCookie(a.frontend.authenticationClient.Jar, a.currentURL, state.Token)
+	err = setAnyConnectHostScanCookie(a.httpClient.Jar, a.currentURL, state.Token)
 	if err != nil {
 		return err
 	}
@@ -201,9 +171,9 @@ func (a *anyConnectAuthentication) runBuiltInAnyConnectHostScan(ctx context.Cont
 	report, err := buildAnyConnectHostScanReport(
 		ctx,
 		requestedFields,
-		a.frontend.client.options.LocalHostname,
-		a.frontend.client.options.Logger,
-		a.frontend.client.options.Context,
+		a.frontend.profile.localHostname,
+		a.frontend.profile.logger,
+		a.frontend.profile.ctx,
 	)
 	if err != nil {
 		return err
@@ -233,8 +203,8 @@ func (a *anyConnectAuthentication) fetchAnyConnectHostScanData(ctx context.Conte
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if a.frontend.client.options.Logger != nil {
-			a.frontend.client.options.Logger.WarnContext(ctx, "optional AnyConnect CSD data request failed: ", err)
+		if a.frontend.profile.logger != nil {
+			a.frontend.profile.logger.WarnContext(ctx, "optional AnyConnect CSD data request failed: ", err)
 		}
 		return nil, nil
 	}
@@ -242,8 +212,8 @@ func (a *anyConnectAuthentication) fetchAnyConnectHostScanData(ctx context.Conte
 		return nil, nil
 	}
 	if response.statusCode != http.StatusOK {
-		if a.frontend.client.options.Logger != nil {
-			a.frontend.client.options.Logger.WarnContext(ctx, "optional AnyConnect CSD data request returned HTTP ", response.statusCode)
+		if a.frontend.profile.logger != nil {
+			a.frontend.profile.logger.WarnContext(ctx, "optional AnyConnect CSD data request returned HTTP ", response.statusCode)
 		}
 		return nil, nil
 	}
@@ -252,8 +222,8 @@ func (a *anyConnectAuthentication) fetchAnyConnectHostScanData(ctx context.Conte
 	decoder.Strict = false
 	err = decoder.Decode(&dataDocument)
 	if err != nil {
-		if a.frontend.client.options.Logger != nil {
-			a.frontend.client.options.Logger.WarnContext(ctx, "ignored malformed optional AnyConnect CSD data response: ", err)
+		if a.frontend.profile.logger != nil {
+			a.frontend.profile.logger.WarnContext(ctx, "ignored malformed optional AnyConnect CSD data response: ", err)
 		}
 		return nil, nil
 	}
@@ -263,15 +233,15 @@ func (a *anyConnectAuthentication) fetchAnyConnectHostScanData(ctx context.Conte
 		field, parseErr := parseAnyConnectHostScanRequestedField(dataField.Value)
 		if parseErr != nil {
 			malformedFields++
-			if a.frontend.client.options.Logger != nil {
-				a.frontend.client.options.Logger.DebugContext(ctx, "ignored malformed AnyConnect CSD data field: ", parseErr)
+			if a.frontend.profile.logger != nil {
+				a.frontend.profile.logger.DebugContext(ctx, "ignored malformed AnyConnect CSD data field: ", parseErr)
 			}
 			continue
 		}
 		fields = append(fields, field)
 	}
-	if malformedFields > 0 && a.frontend.client.options.Logger != nil {
-		a.frontend.client.options.Logger.WarnContext(ctx, "ignored ", malformedFields, " malformed optional AnyConnect CSD data fields")
+	if malformedFields > 0 && a.frontend.profile.logger != nil {
+		a.frontend.profile.logger.WarnContext(ctx, "ignored ", malformedFields, " malformed optional AnyConnect CSD data fields")
 	}
 	return fields, nil
 }
@@ -298,7 +268,7 @@ func (a *anyConnectAuthentication) doAnyConnectHostScanRequest(
 	}
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", anyConnectUserAgent(a.frontend.client))
+	request.Header.Set("User-Agent", a.frontend.profile.anyConnectUserAgent())
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}
@@ -361,7 +331,7 @@ func (a *anyConnectAuthentication) pollAnyConnectHostScanWait(ctx context.Contex
 
 // Upstream run_csd_script invokes the configured wrapper directly with an empty downloaded-stub argument, quoted legacy option values, CSD_SHA256/CSD_TOKEN/CSD_HOSTNAME, and ignores only a started wrapper's non-zero exit status.
 func (a *anyConnectAuthentication) runAnyConnectHostScanWrapper(ctx context.Context, baseURL *url.URL) error {
-	wrapperPath := a.frontend.client.options.CSD.WrapperPath
+	wrapperPath := a.frontend.profile.csd.WrapperPath
 	var err error
 	serverCertificate := a.peerCertificate
 	if serverCertificate == nil {
@@ -372,10 +342,7 @@ func (a *anyConnectAuthentication) runAnyConnectHostScanWrapper(ctx context.Cont
 	}
 	serverMD5 := md5.Sum(serverCertificate.Raw)
 	clientMD5Text := ""
-	clientCertificate := a.frontend.client.selectedTLSClientCertificateDER()
-	if len(clientCertificate) == 0 && len(a.frontend.client.tlsConfig.Certificates) > 0 && len(a.frontend.client.tlsConfig.Certificates[0].Certificate) > 0 {
-		clientCertificate = a.frontend.client.tlsConfig.Certificates[0].Certificate[0]
-	}
+	clientCertificate := a.frontend.profile.network.selectedTLSClientCertificateDER()
 	if len(clientCertificate) > 0 {
 		clientMD5 := md5.Sum(clientCertificate)
 		clientMD5Text = strings.ToUpper(hex.EncodeToString(clientMD5[:]))
@@ -423,8 +390,8 @@ func (a *anyConnectAuthentication) runAnyConnectHostScanWrapper(ctx context.Cont
 	}
 	exitError, exited := err.(*exec.ExitError)
 	if exited && exitError.ProcessState.Exited() {
-		if a.frontend.client.options.Logger != nil {
-			a.frontend.client.options.Logger.WarnContext(ctx, "CSD wrapper exited unsuccessfully; continuing as upstream does: ", err)
+		if a.frontend.profile.logger != nil {
+			a.frontend.profile.logger.WarnContext(ctx, "CSD wrapper exited unsuccessfully; continuing as upstream does: ", err)
 		}
 		return nil
 	}
@@ -439,15 +406,11 @@ func (a *anyConnectAuthentication) probeAnyConnectHostScanCertificate(ctx contex
 	if targetURL.Port() == "" {
 		address = net.JoinHostPort(targetURL.Hostname(), "443")
 	}
-	conn, err := a.frontend.client.httpTransport.DialContext(ctx, "tcp", address)
+	conn, err := a.frontend.profile.network.httpTransport.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return nil, E.Cause(err, "dial AnyConnect CSD wrapper TLS peer")
 	}
-	tlsConfig := a.frontend.client.tlsConfig.Clone()
-	if tlsConfig.ServerName == "" {
-		tlsConfig.ServerName = targetURL.Hostname()
-	}
-	tlsConfig.NextProtos = []string{"http/1.1"}
+	tlsConfig := a.frontend.profile.network.tlsConfiguration(targetURL.Hostname(), "http/1.1")
 	tlsConn := tls.Client(conn, tlsConfig)
 	err = tlsConn.HandshakeContext(ctx)
 	if err != nil {
@@ -460,7 +423,7 @@ func (a *anyConnectAuthentication) probeAnyConnectHostScanCertificate(ctx contex
 		return nil, markTerminal(E.Errors(E.New("CSD wrapper TLS peer sent no certificate"), closeErr))
 	}
 	certificate := connectionState.PeerCertificates[0]
-	authenticatedAddress := a.frontend.client.connectionPeerAddress(tlsConn)
+	authenticatedAddress := a.frontend.profile.network.connectionPeerAddress(tlsConn)
 	if authenticatedAddress.IsValid() {
 		a.authenticatedAddress = authenticatedAddress
 	}

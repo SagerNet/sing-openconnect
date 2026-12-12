@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
-	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/netip"
@@ -19,20 +18,16 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 
 	"golang.org/x/net/publicsuffix"
 )
 
 const (
-	pulseConnectTimeout = 30 * time.Second
-	pulseLogoutTimeout  = 5 * time.Second
+	pulseLogoutTimeout = 5 * time.Second
 )
 
 type pulseFrontend struct {
-	client        *Client
-	localHostname string
+	profile *clientProfile
 }
 
 type pulseAuthentication struct {
@@ -46,7 +41,7 @@ type pulseAuthentication struct {
 	ttlsConnection        *tls.Conn
 	ttlsTransport         *pulseTTLSConn
 	pending               *pulseAuthenticationChallenge
-	tokenGenerator        *softwareTokenGenerator
+	attempt               *authenticationAttempt
 	cookie                []byte
 	authenticationExpires time.Time
 	idleTimeout           time.Duration
@@ -88,35 +83,17 @@ type pulseSessionSnapshot struct {
 	idleTimeout           time.Duration
 }
 
-func init() {
-	registerFlavorFrontend(FlavorPulse, func(client *Client) (flavorFrontend, error) {
-		return newPulseFrontend(client)
-	})
-}
-
-func newPulseFrontend(client *Client) (*pulseFrontend, error) {
-	if client.options.ReportedOS == "" {
-		client.options.ReportedOS = defaultReportedOS()
-	}
-	switch client.options.ReportedOS {
-	case "linux", "linux-64", "win", "mac-intel", "android", "apple-ios":
-	default:
-		return nil, E.New("unsupported Pulse reported OS: ", client.options.ReportedOS)
-	}
-	return &pulseFrontend{client: client, localHostname: client.options.LocalHostname}, nil
-}
-
-func (f *pulseFrontend) BeginAuthentication() authContinuation {
+func (f *pulseFrontend) BeginAuthentication(attempt *authenticationAttempt) authContinuation {
 	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	authentication := &pulseAuthentication{
 		frontend:          f,
 		initializationErr: err,
-		serverURL:         clonePulseURL(f.client.serverURL),
+		serverURL:         clonePulseURL(f.profile.serverURL),
 		jar:               jar,
-		tokenGenerator:    newSoftwareTokenGenerator(f.client.options.Token),
+		attempt:           attempt,
 		promptFlags:       pulsePromptPrimary | pulsePromptUsername | pulsePromptPassword,
 	}
-	directCookie := f.client.takeDirectCookie()
+	directCookie := attempt.cookie
 	if directCookie != "" && err == nil {
 		authentication.cookie = []byte(directCookie)
 		authentication.connecting = true
@@ -125,7 +102,7 @@ func (f *pulseFrontend) BeginAuthentication() authContinuation {
 	return authentication
 }
 
-func (f *pulseFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession) (clientSession, error) {
+func (f *pulseFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession, output *sessionOutput) (clientSession, error) {
 	state, loaded := obtained.(*pulseSessionState)
 	if !loaded || state == nil || state.frontend != f {
 		return nil, E.Extend(ErrProtocolNotSupported, "invalid Pulse obtained session")
@@ -136,11 +113,7 @@ func (f *pulseFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSess
 		return nil, ErrSessionRejected
 	}
 	clear(snapshot.cookie)
-	return newPulseSession(ctx, f.client, state), nil
-}
-
-func (a *pulseAuthentication) Done() <-chan error {
-	return nil
+	return newPulseSession(ctx, f.profile, output, state), nil
 }
 
 func (a *pulseAuthentication) Close() error {
@@ -218,7 +191,7 @@ func (a *pulseAuthentication) Advance(
 		}
 		if retryMessage != "" {
 			a.pending.errorMessage = retryMessage
-			request, requestErr := a.pending.formRequest(a.tokenGenerator)
+			request, requestErr := a.pending.formRequest(a.attempt.token)
 			return nil, request, requestErr
 		}
 		err = a.sendExpandedResponse(a.pending.outerIdentifier, content)
@@ -272,7 +245,7 @@ func (a *pulseAuthentication) Advance(
 			continue
 		}
 		a.pending = &challenge
-		request, err := challenge.formRequest(a.tokenGenerator)
+		request, err := challenge.formRequest(a.attempt.token)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -354,11 +327,7 @@ func (a *pulseAuthentication) start(ctx context.Context) error {
 			return markTerminal(E.New("server requested unsupported outer EAP type: ", packet.typeValue))
 		}
 		ttlsTransport := &pulseTTLSConn{outer: connection, identifier: packet.identifier}
-		tlsConfiguration := a.frontend.client.tlsConfig.Clone()
-		if tlsConfiguration.ServerName == "" {
-			tlsConfiguration.ServerName = a.serverURL.Hostname()
-		}
-		tlsConfiguration.NextProtos = nil
+		tlsConfiguration := a.frontend.profile.network.tlsConfiguration(a.serverURL.Hostname())
 		ttlsConnection := tls.Client(ttlsTransport, tlsConfiguration)
 		err = ttlsConnection.HandshakeContext(ctx)
 		if err != nil {
@@ -393,51 +362,19 @@ func (a *pulseAuthentication) start(ctx context.Context) error {
 }
 
 func (a *pulseAuthentication) openConnection(ctx context.Context) (*pulseIFTConnection, netip.Addr, error) {
-	port, err := pulseURLPort(a.serverURL)
+	port, err := endpointPort(a.serverURL)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
-	destinationHost := a.serverURL.Hostname()
-	if a.acceptedAddress.IsValid() {
-		destinationHost = a.acceptedAddress.String()
-	}
-	destination := M.ParseSocksaddrHostPort(destinationHost, port)
-	rawConnection, err := a.frontend.client.options.Dialer.DialContext(ctx, N.NetworkTCP, destination)
+	setup, err := a.frontend.profile.network.dialTunnelTLS(ctx, a.serverURL.Hostname(), a.acceptedAddress, port, "Pulse")
 	if err != nil {
-		return nil, netip.Addr{}, E.Cause(err, "connect Pulse TLS endpoint")
+		return nil, netip.Addr{}, err
 	}
-	setupComplete := false
-	defer func() {
-		if !setupComplete {
-			_ = rawConnection.Close()
-		}
-	}()
-	stopCancellation := context.AfterFunc(ctx, func() {
-		_ = rawConnection.Close()
-	})
-	defer stopCancellation()
-	deadline := time.Now().Add(pulseConnectTimeout)
-	contextDeadline, hasDeadline := ctx.Deadline()
-	if hasDeadline && contextDeadline.Before(deadline) {
-		deadline = contextDeadline
-	}
-	err = rawConnection.SetDeadline(deadline)
-	if err != nil {
-		return nil, netip.Addr{}, E.Cause(err, "set Pulse TLS connection deadline")
-	}
-	tlsConfiguration := a.frontend.client.tlsConfig.Clone()
-	if tlsConfiguration.ServerName == "" {
-		tlsConfiguration.ServerName = a.serverURL.Hostname()
-	}
-	tlsConfiguration.NextProtos = []string{"http/1.1"}
-	tlsConnection := tls.Client(rawConnection, tlsConfiguration)
-	err = tlsConnection.HandshakeContext(ctx)
-	if err != nil {
-		return nil, netip.Addr{}, E.Cause(err, "handshake Pulse TLS endpoint")
-	}
+	defer setup.abort()
+	tlsConnection := setup.conn
 	acceptedAddress := a.acceptedAddress
 	if !acceptedAddress.IsValid() {
-		acceptedAddress = a.frontend.client.connectionPeerAddress(tlsConnection)
+		acceptedAddress = a.frontend.profile.network.connectionPeerAddress(tlsConnection)
 	}
 	reader := bufio.NewReader(tlsConnection)
 	err = a.writeUpgradeRequest(tlsConnection)
@@ -468,11 +405,9 @@ func (a *pulseAuthentication) openConnection(ctx context.Context) (*pulseIFTConn
 		}
 		return nil, netip.Addr{}, statusErr
 	}
-	err = tlsConnection.SetDeadline(time.Time{})
-	if err != nil {
-		return nil, netip.Addr{}, E.Cause(err, "clear Pulse TLS connection deadline")
+	if err = setup.finish(); err != nil {
+		return nil, netip.Addr{}, err
 	}
-	setupComplete = true
 	return &pulseIFTConnection{Conn: tlsConnection, reader: reader}, acceptedAddress, nil
 }
 
@@ -490,7 +425,7 @@ func (a *pulseAuthentication) writeUpgradeRequest(w io.Writer) error {
 	request.WriteString(" HTTP/1.1\r\nHost: ")
 	request.WriteString(a.serverURL.Host)
 	request.WriteString("\r\nUser-Agent: ")
-	request.WriteString(anyConnectUserAgent(a.frontend.client))
+	request.WriteString(a.frontend.profile.anyConnectUserAgent())
 	request.WriteString("\r\n")
 	if a.jar != nil {
 		cookies := a.jar.Cookies(a.serverURL)
@@ -514,9 +449,9 @@ func (a *pulseAuthentication) writeUpgradeRequest(w io.Writer) error {
 func (a *pulseAuthentication) buildClientInformation() []byte {
 	var content strings.Builder
 	content.WriteString("clientHostName=")
-	content.WriteString(a.frontend.localHostname)
+	content.WriteString(a.frontend.profile.localHostname)
 	if a.connection != nil {
-		localAddress := a.frontend.client.connectionLocalAddress(a.connection)
+		localAddress := a.frontend.profile.network.connectionLocalAddress(a.connection)
 		if localAddress.IsValid() {
 			content.WriteString(" clientIp=")
 			content.WriteString(localAddress.String())
@@ -530,12 +465,12 @@ func (a *pulseAuthentication) buildClientInformation() []byte {
 func (a *pulseAuthentication) buildAuthenticationClientAVPs() ([]byte, error) {
 	var content []byte
 	var err error
-	content, err = appendPulseAVP(content, 0xd5e, pulseVendorJuniper2, []byte(reportedGPOS(a.frontend.client)))
+	content, err = appendPulseAVP(content, 0xd5e, pulseVendorJuniper2, []byte(reportedGPOS(a.frontend.profile)))
 	if err != nil {
 		return nil, err
 	}
-	userAgent := anyConnectUserAgent(a.frontend.client)
-	if !a.frontend.client.options.IPv6Disabled && !strings.HasPrefix(userAgent, "Pulse-Secure/") {
+	userAgent := a.frontend.profile.anyConnectUserAgent()
+	if !a.frontend.profile.ipv6Disabled && !strings.HasPrefix(userAgent, "Pulse-Secure/") {
 		userAgent = "Pulse-Secure/22.2.1.1295 (" + userAgent + ")"
 	}
 	content, err = appendPulseAVP(content, 0xd70, pulseVendorJuniper2, []byte(userAgent))
@@ -641,8 +576,8 @@ func (a *pulseAuthentication) parseChallenge(packet pulseEAPPacket) (pulseAuthen
 					challenge.promptFlags = pulsePromptUsername
 				default:
 					challenge.promptFlags = pulsePromptUsername | pulsePromptPassword
-					if a.frontend.client.options.Logger != nil {
-						a.frontend.client.options.Logger.WarnContext(a.frontend.client.options.Context, "Unknown Pulse D73 prompt value; requesting username and password")
+					if a.frontend.profile.logger != nil {
+						a.frontend.profile.logger.WarnContext(a.frontend.profile.ctx, "Unknown Pulse D73 prompt value; requesting username and password")
 					}
 				}
 			case 0xd7b:
@@ -712,7 +647,7 @@ func (a *pulseAuthentication) parseChallenge(packet pulseEAPPacket) (pulseAuthen
 				}
 				continue
 			}
-			if innerPacket.typeValue == pulseEAPTypeTLS && !a.frontend.client.configuredTLSClientCertificate() {
+			if innerPacket.typeValue == pulseEAPTypeTLS && !a.frontend.profile.network.clientCertificateSet {
 				return pulseAuthenticationChallenge{}, markTerminal(E.Extend(ErrProtocolNotSupported, "server requested EAP-TLS inside EAP-TTLS without a configured client certificate"))
 			}
 			return pulseAuthenticationChallenge{}, markTerminal(E.New("unsupported Pulse nested EAP type: ", innerPacket.typeValue))
@@ -851,8 +786,8 @@ func (a *pulseAuthentication) checkCertificateFingerprint(content []byte) {
 	hex.Encode(encoded, fingerprint[:])
 	matched := strings.EqualFold(string(content), string(encoded))
 	clear(encoded)
-	if !matched && a.frontend.client.options.Logger != nil {
-		a.frontend.client.options.Logger.WarnContext(a.frontend.client.options.Context, "server certificate MD5 AVP does not match the authenticated TLS peer")
+	if !matched && a.frontend.profile.logger != nil {
+		a.frontend.profile.logger.WarnContext(a.frontend.profile.ctx, "server certificate MD5 AVP does not match the authenticated TLS peer")
 	}
 }
 
@@ -1046,37 +981,17 @@ func (f *pulseFrontend) logout(ctx context.Context, snapshot pulseSessionSnapsho
 	logoutURL.Path = "/dana-na/auth/logout.cgi"
 	logoutURL.RawPath = ""
 	logoutURL.RawQuery = ""
-	port, err := pulseURLPort(logoutURL)
+	logoutClient, transport, err := f.profile.network.newPinnedHTTPClient(logoutURL, &pinnedPeer{address: snapshot.acceptedAddress}, snapshot.jar, "Pulse")
 	if err != nil {
 		return err
 	}
-	transport := f.client.httpTransport.Clone()
 	defer transport.CloseIdleConnections()
-	expectedHostname := logoutURL.Hostname()
-	transport.DialContext = func(dialContext context.Context, network string, address string) (net.Conn, error) {
-		hostname, portText, splitErr := net.SplitHostPort(address)
-		if splitErr != nil {
-			return nil, E.Cause(splitErr, "parse Pulse logout destination")
-		}
-		parsedPort, parseErr := strconv.ParseUint(portText, 10, 16)
-		if parseErr != nil || uint16(parsedPort) != port || !strings.EqualFold(hostname, expectedHostname) {
-			return nil, E.New("logout attempted to dial outside the accepted endpoint")
-		}
-		return f.client.options.Dialer.DialContext(dialContext, network, M.ParseSocksaddrHostPort(peerDestinationHost(snapshot.acceptedAddress, expectedHostname), port))
-	}
-	logoutClient := &http.Client{
-		Transport: f.client.wrapHTTPTransport(transport),
-		Jar:       snapshot.jar,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, logoutURL.String(), nil)
 	if err != nil {
 		return E.Cause(err, "create Pulse logout request")
 	}
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", anyConnectUserAgent(f.client))
+	request.Header.Set("User-Agent", f.profile.anyConnectUserAgent())
 	response, err := logoutClient.Do(request)
 	if err != nil {
 		return E.Cause(err, "send Pulse logout request")
@@ -1093,18 +1008,6 @@ func (f *pulseFrontend) logout(ctx context.Context, snapshot pulseSessionSnapsho
 		return E.New("logout returned HTTP ", response.StatusCode)
 	}
 	return nil
-}
-
-func pulseURLPort(serverURL *url.URL) (uint16, error) {
-	portText := serverURL.Port()
-	if portText == "" {
-		return 443, nil
-	}
-	port, err := strconv.ParseUint(portText, 10, 16)
-	if err != nil || port == 0 {
-		return 0, E.New("server URL has an invalid port")
-	}
-	return uint16(port), nil
 }
 
 func clonePulseURL(serverURL *url.URL) *url.URL {

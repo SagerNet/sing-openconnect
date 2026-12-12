@@ -69,11 +69,6 @@ func (s *f5SessionState) loadConfiguration(ctx context.Context) (*f5TunnelConfig
 		if configurationErr != nil && classifyClientSessionError(configurationErr) != clientSessionErrorTerminal {
 			configurationErr = E.Errors(ErrSessionRejected, configurationErr)
 		}
-		if configurationErr == nil && configuration != nil {
-			s.access.Lock()
-			s.acceptedAddress = configuration.configuration.RemoteAddress
-			s.access.Unlock()
-		}
 		s.configuration = configuration
 		s.configurationErr = configurationErr
 	})
@@ -90,7 +85,8 @@ func (f *f5Frontend) fetchTunnelConfiguration(
 	ctx context.Context,
 	snapshot f5SessionSnapshot,
 ) (*f5TunnelConfiguration, error) {
-	httpClient, transport, peer, clientErr := f.newPinnedHTTPClient(snapshot)
+	f.profile.network.httpTransport.CloseIdleConnections()
+	httpClient, transport, clientErr := f.profile.network.newPinnedHTTPClient(snapshot.serverURL, snapshot.peer, snapshot.jar, "F5")
 	if clientErr != nil {
 		return nil, clientErr
 	}
@@ -122,24 +118,24 @@ func (f *f5Frontend) fetchTunnelConfiguration(
 	if parseOptionsErr != nil {
 		return nil, markTerminal(parseOptionsErr)
 	}
-	if f.client.options.IPv6Disabled {
+	if f.profile.ipv6Disabled {
 		configuration.wantIPv6 = false
 		if !configuration.wantIPv4 {
 			return nil, markTerminal(E.New("server did not provide IPv4 tunnel configuration"))
 		}
 	}
-	acceptedAddress := peer.load()
+	acceptedAddress := snapshot.peer.load()
 	encapsulation := pppEncapsulationF5
 	if configuration.hdlc {
 		encapsulation = pppEncapsulationF5HDLC
 	}
 	configuration.configuration.MTU = calculatePPPTunnelMTU(
-		f.client.options.MTU,
-		f.client.options.BaseMTU,
+		f.profile.mtu,
+		f.profile.baseMTU,
 		!acceptedAddress.Is4(),
 		encapsulation,
 	)
-	ipv6Disabled := f.client.options.IPv6Disabled || configuration.configuration.MTU < minimumIPv6MTU
+	ipv6Disabled := f.profile.ipv6Disabled || configuration.configuration.MTU < minimumIPv6MTU
 	if ipv6Disabled {
 		configuration.wantIPv6 = false
 		if !configuration.wantIPv4 {
@@ -151,7 +147,7 @@ func (f *f5Frontend) fetchTunnelConfiguration(
 		configuration.configuration,
 		ipv6Disabled,
 	)
-	connectRequest, buildErr := buildF5ConnectRequest(f.client, snapshot.serverURL, f.localHostname, configuration)
+	connectRequest, buildErr := buildF5ConnectRequest(f.profile, snapshot.serverURL, f.profile.localHostname, configuration)
 	if buildErr != nil {
 		return nil, markTerminal(buildErr)
 	}
@@ -171,7 +167,7 @@ func (f *f5Frontend) doConfigurationRequest(
 	}
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", f5UserAgent(f.client))
+	request.Header.Set("User-Agent", f5UserAgent(f.profile))
 	response, responseErr := httpClient.Do(request)
 	if responseErr != nil {
 		return nil, E.Cause(responseErr, "send F5 ", description, " request")
@@ -398,7 +394,7 @@ func validateF5OptionsStructure(content []byte) error {
 }
 
 func buildF5ConnectRequest(
-	client *Client,
+	profile *clientProfile,
 	serverURL *url.URL,
 	localHostname string,
 	configuration *f5TunnelConfiguration,
@@ -406,7 +402,7 @@ func buildF5ConnectRequest(
 	if serverURL == nil || configuration == nil {
 		return nil, E.New("connect request requires an endpoint and configuration")
 	}
-	userAgent := f5UserAgent(client)
+	userAgent := f5UserAgent(profile)
 	for name, value := range map[string]string{
 		"session ID":     configuration.sessionID,
 		"ur_Z":           configuration.urZ,
@@ -417,7 +413,7 @@ func buildF5ConnectRequest(
 			return nil, E.New("connect ", name, " contains a line break")
 		}
 	}
-	port, portErr := f5URLPort(serverURL)
+	port, portErr := endpointPort(serverURL)
 	if portErr != nil {
 		return nil, portErr
 	}

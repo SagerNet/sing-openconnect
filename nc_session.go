@@ -20,10 +20,10 @@ const (
 type ncSession struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
-	client           *Client
+	profile          *clientProfile
+	output           *sessionOutput
 	state            *ncSessionState
 	snapshot         ncSessionSnapshot
-	localHostname    string
 	access           sync.RWMutex
 	espControlAccess sync.Mutex
 	connection       *ncONCPConnection
@@ -66,7 +66,7 @@ func (s *ncSession) Start() error {
 	s.access.Lock()
 	s.attached = true
 	s.access.Unlock()
-	connection, configuration, err := openNCONCPConnection(s.ctx, s.client, s.snapshot, s.localHostname)
+	connection, configuration, err := openNCONCPConnection(s.ctx, s.profile, s.snapshot, s.profile.localHostname)
 	if err != nil {
 		s.terminate(err)
 		return err
@@ -90,7 +90,7 @@ func (s *ncSession) Start() error {
 	s.ready.Store(true)
 	s.waitGroup.Add(2)
 	s.access.Unlock()
-	s.client.setActiveTransport(s, TransportONCP)
+	s.output.setTransport(TransportONCP)
 	go s.readLoop(connection)
 	go s.controlLoop()
 	return nil
@@ -178,7 +178,7 @@ func (s *ncSession) controlLoop() {
 				s.terminate(err)
 				return
 			}
-			s.client.setActiveTransport(s, TransportONCP)
+			s.output.setTransport(TransportONCP)
 			esp = nil
 			established = nil
 			espDone = nil
@@ -219,7 +219,7 @@ func (s *ncSession) controlLoop() {
 }
 
 func (s *ncSession) startInitialESP() *espChannel {
-	if s.client.options.NoUDP || !s.snapshot.acceptedAddress.Is4() {
+	if s.profile.noUDP || !s.snapshot.acceptedAddress.Is4() {
 		return nil
 	}
 	s.access.RLock()
@@ -233,12 +233,12 @@ func (s *ncSession) startInitialESP() *espChannel {
 		return nil
 	}
 	channel, err := newESPChannel(s.ctx, espChannelConfig{
-		Dialer:          s.client.options.Dialer,
+		Dialer:          s.profile.network.dialer,
 		Remote:          espConfiguration.remote,
 		Keys:            espConfiguration.keys,
 		MTU:             int(configuration.configuration.MTU),
 		DPD:             espConfiguration.dpd,
-		Logger:          s.client.options.Logger,
+		Logger:          s.profile.logger,
 		Deliver:         s.deliverESPData,
 		ProbeNextHeader: espIPv4NextHeader,
 		AcceptLZO:       true,
@@ -266,8 +266,8 @@ func (s *ncSession) startInitialESP() *espChannel {
 			s.configuration.esp = nil
 		}
 		s.access.Unlock()
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, "ESP startup failed; using oNCP/TLS: ", err)
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, "ESP startup failed; using oNCP/TLS: ", err)
 		}
 		return nil
 	}
@@ -305,7 +305,7 @@ func (s *ncSession) enableESP(channel *espChannel) error {
 		return E.Cause(err, "enable Network Connect ESP over oNCP")
 	}
 	s.espEnabled.Store(true)
-	s.client.setActiveTransport(s, TransportESP)
+	s.output.setTransport(TransportESP)
 	return nil
 }
 
@@ -335,8 +335,8 @@ func (s *ncSession) fallbackFromESP(channel *espChannel, channelErr error) error
 		}
 	}
 	s.access.Unlock()
-	if channelErr != nil && s.client.options.Logger != nil {
-		s.client.options.Logger.WarnContext(s.ctx, "ESP failed; using oNCP/TLS: ", channelErr)
+	if channelErr != nil && s.profile.logger != nil {
+		s.profile.logger.WarnContext(s.ctx, "ESP failed; using oNCP/TLS: ", channelErr)
 	}
 	return nil
 }
@@ -351,8 +351,8 @@ func (s *ncSession) handleESPRekey(payload []byte) error {
 	channel := s.esp
 	s.access.RUnlock()
 	if espConfiguration == nil || espConfiguration.keys == nil || channel == nil {
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.DebugContext(s.ctx, "Ignoring Network Connect ESP KMP 302 without an active ESP channel")
+		if s.profile.logger != nil {
+			s.profile.logger.DebugContext(s.ctx, "Ignoring Network Connect ESP KMP 302 without an active ESP channel")
 		}
 		return nil
 	}
@@ -370,27 +370,27 @@ func (s *ncSession) handleESPRekey(payload []byte) error {
 	}
 	parameters, err := parseNCONCPESPParameters(payload, parameters)
 	if err != nil {
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, "ESP rekey was unusable; using oNCP/TLS: ", err)
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, "ESP rekey was unusable; using oNCP/TLS: ", err)
 		}
 		_ = channel.Close()
 		return nil
 	}
-	if s.client.options.DPDInterval > 0 {
-		parameters.dpd = s.client.options.DPDInterval
+	if s.profile.dpdInterval > 0 {
+		parameters.dpd = s.profile.dpdInterval
 	}
 	defer parameters.clear()
 	if parameters.port != espConfiguration.port {
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, "ESP rekey changed the UDP port; using oNCP/TLS")
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, "ESP rekey changed the UDP port; using oNCP/TLS")
 		}
 		_ = channel.Close()
 		return nil
 	}
 	keyConfiguration, response, err := buildNCONCPESPKeyConfiguration(parameters)
 	if err != nil {
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, "ESP rekey keys were unusable; using oNCP/TLS: ", err)
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, "ESP rekey keys were unusable; using oNCP/TLS: ", err)
 		}
 		_ = channel.Close()
 		return nil
@@ -408,12 +408,12 @@ func (s *ncSession) handleESPRekey(payload []byte) error {
 	}
 	wasEnabled := s.espEnabled.Swap(false)
 	if wasEnabled {
-		s.client.setActiveTransport(s, TransportONCP)
+		s.output.setTransport(TransportONCP)
 	}
 	err = espConfiguration.keys.install(keyConfiguration)
 	if err != nil {
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.WarnContext(s.ctx, "ESP rekey installation failed; using oNCP/TLS: ", err)
+		if s.profile.logger != nil {
+			s.profile.logger.WarnContext(s.ctx, "ESP rekey installation failed; using oNCP/TLS: ", err)
 		}
 		_ = channel.Close()
 		return nil
@@ -431,7 +431,7 @@ func (s *ncSession) handleESPRekey(payload []byte) error {
 	s.access.Unlock()
 	if wasEnabled && channel.Ready() {
 		s.espEnabled.Store(true)
-		s.client.setActiveTransport(s, TransportESP)
+		s.output.setTransport(TransportESP)
 	}
 	return nil
 }
@@ -454,7 +454,7 @@ func (s *ncSession) handleServerESPControl(payload []byte) error {
 	s.access.Unlock()
 	s.espControlAccess.Unlock()
 	if wasEnabled {
-		s.client.setActiveTransport(s, TransportONCP)
+		s.output.setTransport(TransportONCP)
 	}
 	if channel != nil {
 		return channel.Close()
@@ -482,17 +482,17 @@ func (s *ncSession) deliverTLSData(packetBuffer *buf.Buffer) error {
 			return markTerminal(E.New("oNCP KMP 300 contains a truncated IPv4 packet"))
 		}
 		if packetLength == packetBuffer.Len() {
-			s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
+			s.output.deliver(s.ctx, packetBuffer)
 			return nil
 		}
-		s.client.pushIncomingDataPacketContext(s.ctx, newPacketBufferFrom(payload[:packetLength]))
+		s.output.deliver(s.ctx, newPacketBufferFrom(payload[:packetLength]))
 		payload = payload[packetLength:]
 	}
 	packetBuffer.Release()
 	return nil
 }
 
-func (s *ncSession) deliverESPData(packetBuffer *buf.Buffer) {
+func (s *ncSession) deliverESPData(ctx context.Context, packetBuffer *buf.Buffer) {
 	if !s.espEnabled.Load() {
 		packetBuffer.Release()
 		return
@@ -500,12 +500,12 @@ func (s *ncSession) deliverESPData(packetBuffer *buf.Buffer) {
 	_, err := validateNCONCPIPv4Packet(packetBuffer.Bytes(), true)
 	if err != nil {
 		packetBuffer.Release()
-		if s.client.options.Logger != nil {
-			s.client.options.Logger.DebugContext(s.ctx, "Ignoring invalid Network Connect ESP IPv4 packet: ", err)
+		if s.profile.logger != nil {
+			s.profile.logger.DebugContext(s.ctx, "Ignoring invalid Network Connect ESP IPv4 packet: ", err)
 		}
 		return
 	}
-	s.client.pushIncomingDataPacketContext(s.ctx, packetBuffer)
+	s.output.deliver(ctx, packetBuffer)
 }
 
 func validateNCONCPIPv4Packet(payload []byte, exact bool) (int, error) {
@@ -538,17 +538,6 @@ func (s *ncSession) TunnelConfiguration() TunnelConfiguration {
 		return TunnelConfiguration{}
 	}
 	return cloneTunnelConfiguration(s.configuration.configuration)
-}
-
-func (s *ncSession) WriteDataPacket(payload []byte) error {
-	return s.WriteDataPackets([][]byte{payload})
-}
-
-func (s *ncSession) WriteDataPackets(payloads [][]byte) error {
-	if len(payloads) == 0 {
-		return nil
-	}
-	return s.WriteDataPacketBuffers(newPacketBuffersFrom(payloads))
 }
 
 func (s *ncSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
@@ -662,7 +651,7 @@ func (s *ncSession) terminate(err error) {
 		attached := s.attached
 		s.attached = false
 		s.access.Unlock()
-		s.client.stopActiveTransport(s)
+		s.output.stop()
 		if connection != nil {
 			closeErr := connection.Close()
 			if closeErr != nil && !E.IsClosed(closeErr) {

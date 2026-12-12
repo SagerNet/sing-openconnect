@@ -79,7 +79,6 @@ func (s *fortinetSessionState) loadConfiguration(ctx context.Context) (*fortinet
 		if configurationErr == nil && configuration != nil {
 			s.access.Lock()
 			s.svpnCookie = cookie
-			s.acceptedAddress = configuration.configuration.RemoteAddress
 			s.access.Unlock()
 		}
 		s.configuration = configuration
@@ -98,13 +97,14 @@ func (f *fortinetFrontend) fetchTunnelConfiguration(
 	ctx context.Context,
 	snapshot fortinetSessionSnapshot,
 ) (*fortinetTunnelConfiguration, string, error) {
-	httpClient, transport, peer, clientErr := f.newPinnedHTTPClient(snapshot)
+	f.profile.network.httpTransport.CloseIdleConnections()
+	httpClient, transport, clientErr := f.profile.network.newPinnedHTTPClient(snapshot.serverURL, snapshot.peer, snapshot.jar, "Fortinet")
 	if clientErr != nil {
 		return nil, "", clientErr
 	}
 	defer transport.CloseIdleConnections()
 	configurationURL := newFortinetEndpointURL(snapshot.serverURL, "/remote/fortisslvpn_xml")
-	if !f.client.options.IPv6Disabled {
+	if !f.profile.ipv6Disabled {
 		configurationURL.RawQuery = "dual_stack=1"
 	}
 	response, responseBody, requestErr := f.doConfigurationRequest(ctx, httpClient, configurationURL)
@@ -136,24 +136,24 @@ func (f *fortinetFrontend) fetchTunnelConfiguration(
 	if parseErr != nil {
 		return nil, "", markTerminal(parseErr)
 	}
-	if f.client.options.IPv6Disabled {
+	if f.profile.ipv6Disabled {
 		configuration.wantIPv6 = false
 		configuration.proposedIPv6 = netip.Prefix{}
 		if !configuration.wantIPv4 {
 			return nil, "", markTerminal(E.New("server did not provide IPv4 tunnel configuration"))
 		}
 	}
-	if f.client.options.DPDInterval > 0 {
-		configuration.echoInterval = f.client.options.DPDInterval
+	if f.profile.dpdInterval > 0 {
+		configuration.echoInterval = f.profile.dpdInterval
 	}
-	acceptedAddress := peer.load()
+	acceptedAddress := snapshot.peer.load()
 	configuration.configuration.MTU = calculatePPPTunnelMTU(
-		f.client.options.MTU,
-		f.client.options.BaseMTU,
+		f.profile.mtu,
+		f.profile.baseMTU,
 		!acceptedAddress.Is4(),
 		pppEncapsulationFortinet,
 	)
-	ipv6Disabled := f.client.options.IPv6Disabled || configuration.configuration.MTU < minimumIPv6MTU
+	ipv6Disabled := f.profile.ipv6Disabled || configuration.configuration.MTU < minimumIPv6MTU
 	if ipv6Disabled {
 		configuration.wantIPv6 = false
 		configuration.proposedIPv6 = netip.Prefix{}
@@ -171,7 +171,7 @@ func (f *fortinetFrontend) fetchTunnelConfiguration(
 	if !loaded {
 		return nil, "", ErrSessionRejected
 	}
-	tlsRequest, buildTLSErr := buildFortinetTLSConnectRequest(tunnelURL, snapshot.jar, fortinetUserAgent(f.client))
+	tlsRequest, buildTLSErr := buildFortinetTLSConnectRequest(tunnelURL, snapshot.jar, fortinetUserAgent(f.profile))
 	if buildTLSErr != nil {
 		return nil, "", markTerminal(buildTLSErr)
 	}
@@ -194,7 +194,7 @@ func (f *fortinetFrontend) doConfigurationRequest(
 		return nil, nil, E.Cause(requestErr, "create Fortinet configuration request")
 	}
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", fortinetUserAgent(f.client))
+	request.Header.Set("User-Agent", fortinetUserAgent(f.profile))
 	response, responseErr := httpClient.Do(request)
 	if responseErr != nil {
 		return nil, nil, E.Cause(responseErr, "send Fortinet configuration request")
@@ -644,7 +644,7 @@ func fortinetCookieValue(jar http.CookieJar, requestURL *url.URL) (string, bool)
 }
 
 func buildFortinetTLSConnectRequest(requestURL *url.URL, jar http.CookieJar, userAgent string) ([]byte, error) {
-	port, portErr := fortinetURLPort(requestURL)
+	port, portErr := endpointPort(requestURL)
 	if portErr != nil {
 		return nil, portErr
 	}

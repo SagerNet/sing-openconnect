@@ -29,8 +29,8 @@ const (
 )
 
 type ncFrontend struct {
-	client        *Client
-	localHostname string
+	tncc    *TNCCOptions
+	profile *clientProfile
 }
 
 type ncAuthentication struct {
@@ -44,7 +44,7 @@ type ncAuthentication struct {
 	currentAddress      netip.Addr
 	currentCertificate  *x509.Certificate
 	currentForm         *ncAuthenticationForm
-	tokenGenerator      *softwareTokenGenerator
+	attempt             *authenticationAttempt
 	tnccRunner          ncTNCCRunner
 	requests            int
 	primaryPasswordSeen bool
@@ -86,20 +86,6 @@ type ncSessionSnapshot struct {
 	dsid            string
 }
 
-func init() {
-	registerFlavorFrontend(FlavorNC, func(client *Client) (flavorFrontend, error) {
-		return newNCFrontend(client)
-	})
-}
-
-func newNCFrontend(client *Client) (*ncFrontend, error) {
-	err := validateNCTNCCOptions(client.options.TNCC)
-	if err != nil {
-		return nil, err
-	}
-	return &ncFrontend{client: client, localHostname: client.options.LocalHostname}, nil
-}
-
 func validateNCTNCCOptions(options *TNCCOptions) error {
 	if options == nil {
 		return nil
@@ -125,10 +111,10 @@ func validateNCTNCCOptions(options *TNCCOptions) error {
 	return nil
 }
 
-func (f *ncFrontend) BeginAuthentication() authContinuation {
-	f.client.httpTransport.CloseIdleConnections()
-	serverURL := cloneNCURL(f.client.serverURL)
-	directCookie := f.client.takeDirectCookie()
+func (f *ncFrontend) BeginAuthentication(attempt *authenticationAttempt) authContinuation {
+	f.profile.network.httpTransport.CloseIdleConnections()
+	serverURL := cloneNCURL(f.profile.serverURL)
+	directCookie := attempt.cookie
 	if directCookie != "" {
 		jar, values, directErr := newDirectCookieJar(serverURL, directCookie, "DSID")
 		dsid := values["DSID"]
@@ -146,14 +132,8 @@ func (f *ncFrontend) BeginAuthentication() authContinuation {
 		}
 	}
 	jar, initializationErr := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
-	transport := f.client.httpTransport.Clone()
-	authenticationClient := &http.Client{
-		Transport: f.client.wrapHTTPTransport(transport),
-		Jar:       jar,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	transport := f.profile.network.httpTransport.Clone()
+	authenticationClient := f.profile.network.newHTTPClient(transport, jar)
 	return &ncAuthentication{
 		frontend:          f,
 		initializationErr: initializationErr,
@@ -161,11 +141,11 @@ func (f *ncFrontend) BeginAuthentication() authContinuation {
 		transport:         transport,
 		jar:               jar,
 		currentURL:        serverURL,
-		tokenGenerator:    newSoftwareTokenGenerator(f.client.options.Token),
+		attempt:           attempt,
 	}
 }
 
-func (f *ncFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession) (clientSession, error) {
+func (f *ncFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession, output *sessionOutput) (clientSession, error) {
 	state, valid := obtained.(*ncSessionState)
 	if !valid || state == nil || state.frontend != f {
 		return nil, markTerminal(E.Extend(ErrProtocolNotSupported, "received an invalid obtained session"))
@@ -176,18 +156,15 @@ func (f *ncFrontend) ConnectTunnel(ctx context.Context, obtained obtainedSession
 	}
 	sessionContext, cancelSession := context.WithCancel(ctx)
 	return &ncSession{
-		ctx:           sessionContext,
-		cancel:        cancelSession,
-		client:        f.client,
-		state:         state,
-		snapshot:      snapshot,
-		localHostname: f.localHostname,
-		done:          make(chan error, 1),
-	}, nil
-}
+		ctx:      sessionContext,
+		cancel:   cancelSession,
+		profile:  f.profile,
+		output:   output,
+		state:    state,
+		snapshot: snapshot,
 
-func (a *ncAuthentication) Done() <-chan error {
-	return nil
+		done: make(chan error, 1),
+	}, nil
 }
 
 func (a *ncAuthentication) Close() error {
@@ -482,7 +459,7 @@ func (a *ncAuthentication) doAuthenticationRequest(
 	}
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", ncUserAgent(a.frontend.client))
+	request.Header.Set("User-Agent", ncUserAgent(a.frontend.profile))
 	if method == http.MethodPost {
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		paddingLength := 64*(1+len(encodedForm)/64) - len(encodedForm)
@@ -491,7 +468,7 @@ func (a *ncAuthentication) doAuthenticationRequest(
 	var acceptedAddress netip.Addr
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			acceptedAddress = a.frontend.client.connectionPeerAddress(info.Conn)
+			acceptedAddress = a.frontend.profile.network.connectionPeerAddress(info.Conn)
 		},
 	}
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
@@ -593,24 +570,24 @@ func (a *ncAuthentication) authenticationRequestFromForm(form *ncAuthenticationF
 			passwordNumber++
 			if (firstPrimary || repeatedPrimary) && passwordNumber == 1 {
 				requestField.CacheKey = authCachePassword
-			} else if ncTokenPasswordField(form.id, passwordNumber) && a.tokenGenerator.CanGenerate(tokenMessage) {
+			} else if ncTokenPasswordField(form.id, passwordNumber) && a.attempt.token.CanGenerate(tokenMessage) {
 				requestField.Kind = authFormFieldToken
-				generator := a.tokenGenerator
+				generator := a.attempt.token
 				requestField.Automatic = func(ctx context.Context) (string, error) {
 					return generator.Generate(ctx, tokenMessage)
 				}
 			}
 		}
-		if form.id == "loginForm" && field.kind == AuthFormFieldText && field.name == "VerificationCode" && a.tokenGenerator.CanGenerate(tokenMessage) {
+		if form.id == "loginForm" && field.kind == AuthFormFieldText && field.name == "VerificationCode" && a.attempt.token.CanGenerate(tokenMessage) {
 			requestField.Kind = authFormFieldToken
-			generator := a.tokenGenerator
+			generator := a.attempt.token
 			requestField.Automatic = func(ctx context.Context) (string, error) {
 				return generator.Generate(ctx, tokenMessage)
 			}
 		}
 		if field.kind == AuthFormFieldSelect && (field.name == "realm" || form.roleForm) {
 			requestField.CacheKey = authCacheAuthGroup
-			a.normalizeConfiguredAuthGroup(&requestField)
+			a.attempt.matchGroup(requestField.Options)
 		}
 		request.Fields = append(request.Fields, requestField)
 	}
@@ -638,22 +615,6 @@ func ncTokenPasswordField(formIdentifier string, passwordNumber int) bool {
 	default:
 		return false
 	}
-}
-
-func (a *ncAuthentication) normalizeConfiguredAuthGroup(field *authenticationRequestField) {
-	a.frontend.client.authChallengeAccess.Lock()
-	configuredGroup := a.frontend.client.stableCredentials[authCacheAuthGroup]
-	a.frontend.client.authChallengeAccess.Unlock()
-	if configuredGroup == "" {
-		return
-	}
-	for _, choice := range field.Options {
-		if configuredGroup == choice.Value || configuredGroup == choice.Label {
-			a.frontend.client.storeStableCredential(authCacheAuthGroup, choice.Value)
-			return
-		}
-	}
-	a.frontend.client.clearStableCredentials(authCacheAuthGroup)
 }
 
 func encodeNCAuthenticationResponse(form *ncAuthenticationForm, response *authenticationResponse) (string, error) {
@@ -720,8 +681,8 @@ func (s *ncSessionState) tnccInterval() time.Duration {
 	if runner == nil {
 		return 0
 	}
-	if s.frontend.client.options.TrojanInterval > 0 {
-		return s.frontend.client.options.TrojanInterval
+	if s.frontend.profile.trojanInterval > 0 {
+		return s.frontend.profile.trojanInterval
 	}
 	return runner.Interval()
 }
@@ -785,7 +746,7 @@ func (f *ncFrontend) logout(ctx context.Context, snapshot ncSessionSnapshot) err
 	logoutURL.RawQuery = ""
 	logoutURL.ForceQuery = false
 	logoutURL.Fragment = ""
-	logoutClient, transport, _, err := newNCPinnedHTTPClient(f.client, snapshot.serverURL, snapshot.acceptedAddress, snapshot.jar)
+	logoutClient, transport, err := f.profile.network.newPinnedHTTPClient(snapshot.serverURL, &pinnedPeer{address: snapshot.acceptedAddress}, snapshot.jar, "Network Connect")
 	if err != nil {
 		return err
 	}
@@ -796,7 +757,7 @@ func (f *ncFrontend) logout(ctx context.Context, snapshot ncSessionSnapshot) err
 	}
 	request.Header.Set("Accept", "*/*")
 	request.Header.Set("Accept-Encoding", "identity")
-	request.Header.Set("User-Agent", ncUserAgent(f.client))
+	request.Header.Set("User-Agent", ncUserAgent(f.profile))
 	response, err := logoutClient.Do(request)
 	if err != nil {
 		return E.Cause(err, "send Network Connect logout request")
@@ -818,22 +779,6 @@ func (f *ncFrontend) logout(ctx context.Context, snapshot ncSessionSnapshot) err
 	return nil
 }
 
-func newNCPinnedHTTPClient(
-	client *Client,
-	serverURL *url.URL,
-	acceptedAddress netip.Addr,
-	jar http.CookieJar,
-) (*http.Client, *http.Transport, *pinnedHTTPPeer, error) {
-	if serverURL == nil || jar == nil {
-		return nil, nil, nil, E.New("accepted endpoint is incomplete")
-	}
-	expectedPort, err := ncURLPort(serverURL)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return newPinnedHTTPClient(client, serverURL, acceptedAddress, jar, expectedPort, "Network Connect")
-}
-
 func cloneNCURL(serverURL *url.URL) *url.URL {
 	if serverURL == nil {
 		return nil
@@ -842,24 +787,9 @@ func cloneNCURL(serverURL *url.URL) *url.URL {
 	return &cloned
 }
 
-func ncURLPort(serverURL *url.URL) (uint16, error) {
-	if serverURL == nil {
-		return 0, E.New("URL is missing")
-	}
-	portText := serverURL.Port()
-	if portText == "" {
-		return 443, nil
-	}
-	port, err := strconv.ParseUint(portText, 10, 16)
-	if err != nil || port == 0 {
-		return 0, E.New("URL has an invalid port")
-	}
-	return uint16(port), nil
-}
-
-func ncUserAgent(client *Client) string {
-	if client.options.UserAgent != "" {
-		return client.options.UserAgent
+func ncUserAgent(profile *clientProfile) string {
+	if profile.userAgent != "" {
+		return profile.userAgent
 	}
 	return ncDefaultUserAgent
 }
