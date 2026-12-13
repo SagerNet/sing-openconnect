@@ -10,6 +10,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 const (
@@ -160,77 +161,55 @@ func parseFortinetTokenInfo(content []byte, username string) (*fortinetAuthentic
 }
 
 func parseFortinetHTMLChallenge(content []byte) (*fortinetAuthenticationForm, error) {
-	document, parseErr := html.Parse(bytes.NewReader(content))
-	if parseErr != nil {
-		return nil, E.Cause(parseErr, "parse Fortinet HTML challenge")
+	// FortiGate can place a form directly inside a table, leaving its inputs
+	// outside the form in the parsed HTML tree.
+	tokenizer := html.NewTokenizer(bytes.NewReader(content))
+	var formToken html.Token
+	for formToken.DataAtom != atom.Form {
+		switch tokenizer.Next() {
+		case html.StartTagToken, html.SelfClosingTagToken:
+			formToken = tokenizer.Token()
+		case html.ErrorToken:
+			return nil, E.New("HTTP 401 response has no HTML form")
+		}
 	}
-	formNode := findFortinetHTMLNode(document, "form")
-	if formNode == nil {
-		return nil, E.New("HTTP 401 response has no HTML form")
-	}
-	method := strings.ToUpper(strings.TrimSpace(fortinetHTMLAttribute(formNode, "method")))
-	if method != "POST" {
+	method := strings.TrimSpace(fortinetHTMLAttribute(formToken.Attr, "method"))
+	if !strings.EqualFold(method, http.MethodPost) {
 		return nil, E.New("HTML challenge form is not POST")
 	}
-	formID := strings.TrimSpace(fortinetHTMLAttribute(formNode, "id"))
-	if formID == "" {
-		formID = "_challenge"
-	}
 	form := &fortinetAuthenticationForm{
-		id:      formID,
-		action:  strings.TrimSpace(fortinetHTMLAttribute(formNode, "action")),
-		message: strings.TrimSpace(fortinetHTMLText(findFortinetHTMLNode(formNode, "b"))),
+		id:     strings.TrimSpace(fortinetHTMLAttribute(formToken.Attr, "id")),
+		action: strings.TrimSpace(fortinetHTMLAttribute(formToken.Attr, "action")),
 	}
-	var walk func(*html.Node) error
-	walk = func(node *html.Node) error {
-		if node.Type == html.ElementNode && strings.EqualFold(node.Data, "input") {
-			fieldType := strings.ToLower(strings.TrimSpace(fortinetHTMLAttribute(node, "type")))
-			hiddenByStyle := fortinetHTMLAttribute(node, "style") == "display: none;"
-			if fieldType == "" {
-				fieldType = "text"
-			}
-			var kind string
-			switch fieldType {
-			case "hidden":
-				kind = authFormFieldHidden
-			case "password":
-				kind = AuthFormFieldPassword
-			case "text", "email":
-				kind = AuthFormFieldText
-			case "submit", "button", "reset", "image":
-				return nil
-			default:
-				return E.New("unsupported Fortinet HTML challenge input type: ", fieldType)
-			}
-			if hiddenByStyle {
-				kind = authFormFieldHidden
-			}
-			name := strings.TrimSpace(fortinetHTMLAttribute(node, "name"))
-			if name == "" {
-				return E.New("HTML challenge input has no name")
-			}
-			form.fields = append(form.fields, fortinetAuthenticationField{
-				submissionKey: fortinetSubmissionKey(formID, len(form.fields)),
-				name:          name,
-				label:         name + ": ",
-				kind:          kind,
-				value:         fortinetHTMLAttribute(node, "value"),
-			})
+	if form.id == "" {
+		form.id = "_challenge"
+	}
+	var message []string
+	var boldDepth int
+	var messageDone bool
+	for tokenizer.Next() != html.ErrorToken {
+		token := tokenizer.Token()
+		if token.DataAtom == atom.Form {
+			break
 		}
-		for child := node.FirstChild; child != nil; child = child.NextSibling {
-			walkErr := walk(child)
-			if walkErr != nil {
-				return walkErr
+		switch {
+		case token.DataAtom == atom.Input && token.Type != html.EndTagToken:
+			err := form.addHTMLInput(token.Attr)
+			if err != nil {
+				return nil, err
 			}
+		case token.DataAtom == atom.B && !messageDone:
+			if token.Type != html.EndTagToken {
+				boldDepth++
+			} else if boldDepth > 0 {
+				boldDepth--
+				messageDone = boldDepth == 0
+			}
+		case token.Type == html.TextToken && boldDepth > 0:
+			message = append(message, strings.Fields(token.Data)...)
 		}
-		return nil
 	}
-	walkErr := walk(formNode)
-	if walkErr != nil {
-		return nil, walkErr
-	}
-	usernameFound := false
-	credentialFound := false
+	var usernameFound, credentialFound bool
 	for _, field := range form.fields {
 		if field.name == "username" && field.kind == authFormFieldHidden {
 			usernameFound = true
@@ -242,7 +221,40 @@ func parseFortinetHTMLChallenge(content []byte) (*fortinetAuthenticationForm, er
 	if !usernameFound || !credentialFound {
 		return nil, E.New("HTML challenge omitted hidden username or credential input")
 	}
+	form.message = strings.Join(message, " ")
 	return form, nil
+}
+
+func (f *fortinetAuthenticationForm) addHTMLInput(attributes []html.Attribute) error {
+	fieldType := strings.ToLower(strings.TrimSpace(fortinetHTMLAttribute(attributes, "type")))
+	var kind string
+	switch fieldType {
+	case "hidden":
+		kind = authFormFieldHidden
+	case "password":
+		kind = AuthFormFieldPassword
+	case "", "text", "email":
+		kind = AuthFormFieldText
+	case "submit", "button", "reset", "image":
+		return nil
+	default:
+		return E.New("unsupported Fortinet HTML challenge input type: ", fieldType)
+	}
+	if fortinetHTMLAttribute(attributes, "style") == "display: none;" {
+		kind = authFormFieldHidden
+	}
+	name := strings.TrimSpace(fortinetHTMLAttribute(attributes, "name"))
+	if name == "" {
+		return E.New("HTML challenge input has no name")
+	}
+	f.fields = append(f.fields, fortinetAuthenticationField{
+		submissionKey: fortinetSubmissionKey(f.id, len(f.fields)),
+		name:          name,
+		label:         name + ": ",
+		kind:          kind,
+		value:         fortinetHTMLAttribute(attributes, "value"),
+	})
+	return nil
 }
 
 func parseFortinetHostCheckAction(content []byte) (string, bool, error) {
@@ -254,7 +266,7 @@ func parseFortinetHostCheckAction(content []byte) (string, bool, error) {
 	var walk func(*html.Node) error
 	walk = func(node *html.Node) error {
 		if node.Type == html.ElementNode && strings.EqualFold(node.Data, "form") {
-			candidate := strings.TrimSpace(fortinetHTMLAttribute(node, "action"))
+			candidate := strings.TrimSpace(fortinetHTMLAttribute(node.Attr, "action"))
 			if candidate != "" {
 				candidateURL, candidateErr := url.Parse(candidate)
 				if candidateErr != nil {
@@ -264,7 +276,7 @@ func parseFortinetHostCheckAction(content []byte) (string, bool, error) {
 					candidateURL = nil
 				}
 				if candidateURL != nil && candidateURL.Path == "/remote/hostcheck_validate" {
-					method := strings.ToUpper(strings.TrimSpace(fortinetHTMLAttribute(node, "method")))
+					method := strings.ToUpper(strings.TrimSpace(fortinetHTMLAttribute(node.Attr, "method")))
 					if method != "" && method != http.MethodPost {
 						return E.New("Fortinet hostcheck validation form is not POST")
 					}
@@ -379,49 +391,11 @@ func fortinetSubmissionKey(formID string, fieldIndex int) string {
 	return formID + ":" + strconv.Itoa(fieldIndex)
 }
 
-func findFortinetHTMLNode(node *html.Node, name string) *html.Node {
-	if node == nil {
-		return nil
-	}
-	if node.Type == html.ElementNode && strings.EqualFold(node.Data, name) {
-		return node
-	}
-	for child := node.FirstChild; child != nil; child = child.NextSibling {
-		found := findFortinetHTMLNode(child, name)
-		if found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
-func fortinetHTMLAttribute(node *html.Node, name string) string {
-	if node == nil {
-		return ""
-	}
-	for _, attribute := range node.Attr {
+func fortinetHTMLAttribute(attributes []html.Attribute, name string) string {
+	for _, attribute := range attributes {
 		if strings.EqualFold(attribute.Key, name) {
 			return attribute.Val
 		}
 	}
 	return ""
-}
-
-func fortinetHTMLText(node *html.Node) string {
-	if node == nil {
-		return ""
-	}
-	var builder strings.Builder
-	var walk func(*html.Node)
-	walk = func(current *html.Node) {
-		if current.Type == html.TextNode {
-			builder.WriteString(current.Data)
-			builder.WriteByte(' ')
-		}
-		for child := current.FirstChild; child != nil; child = child.NextSibling {
-			walk(child)
-		}
-	}
-	walk(node)
-	return strings.Join(strings.Fields(builder.String()), " ")
 }
