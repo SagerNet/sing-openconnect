@@ -666,6 +666,9 @@ func (a *anyConnectAuthentication) buildSSOBrowserRequest() (*authenticationRequ
 	if a.currentForm.SSO.TokenCookie == "" {
 		return nil, markTerminal(E.New("SSO form omitted sso-v2-token-cookie-name"))
 	}
+	if a.currentForm.SSO.TokenCookie == a.currentForm.SSO.ErrorCookie {
+		return nil, markTerminal(E.New("SSO form uses the same cookie for success and failure"))
+	}
 	loginURL, err := url.Parse(a.currentForm.SSO.LoginURL)
 	if err != nil {
 		return nil, markTerminal(E.Cause(err, "parse AnyConnect SSO login URL"))
@@ -684,13 +687,15 @@ func (a *anyConnectAuthentication) buildSSOBrowserRequest() (*authenticationRequ
 		Message: a.currentForm.Message,
 		Error:   a.currentForm.Error,
 		Browser: &BrowserRequest{
-			URL:         a.currentForm.SSO.LoginURL,
-			FinalURL:    a.currentForm.SSO.FinalURL,
-			CookieNames: []string{a.currentForm.SSO.TokenCookie},
+			URL: a.currentForm.SSO.LoginURL,
+			Cookies: &BrowserCookies{
+				FinalURL: a.currentForm.SSO.FinalURL,
+				Names:    []string{a.currentForm.SSO.TokenCookie},
+			},
 		},
 	}
 	if a.currentForm.SSO.ErrorCookie != "" {
-		request.Browser.EarlyCookieNames = []string{a.currentForm.SSO.ErrorCookie}
+		request.Browser.Cookies.EarlyNames = []string{a.currentForm.SSO.ErrorCookie}
 	}
 	for i := range a.currentForm.Fields {
 		field := &a.currentForm.Fields[i]

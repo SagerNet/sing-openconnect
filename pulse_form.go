@@ -130,10 +130,6 @@ func pulseChoiceForm(
 	for _, value := range values {
 		choices = append(choices, AuthFormChoice{Value: value, Label: value})
 	}
-	defaultValue := ""
-	if len(values) > 0 {
-		defaultValue = values[0]
-	}
 	return &authenticationRequest{
 		FormID:  formID,
 		Message: message,
@@ -142,7 +138,6 @@ func pulseChoiceForm(
 			Name:          name,
 			Label:         label,
 			Kind:          AuthFormFieldSelect,
-			Value:         defaultValue,
 			Options:       choices,
 			CacheKey:      cacheKey,
 		}},
