@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -164,8 +165,8 @@ func (s *pulseSession) readLoop(connection *pulseIFTConnection) {
 		}
 		switch frame.frameType {
 		case 4:
-			version := pulsePacketVersion(frame.packetBuffer.Bytes())
-			if version != 4 && version != 6 {
+			version := header.IPVersion(frame.packetBuffer.Bytes())
+			if version != header.IPv4Version && version != header.IPv6Version {
 				frame.packetBuffer.Release()
 				if s.profile.logger != nil {
 					s.profile.logger.DebugContext(s.ctx, "Ignoring Pulse data frame with unknown IP version")
@@ -319,10 +320,10 @@ func (s *pulseSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error
 	espAllowsIPv6 := false
 	if s.configuration != nil {
 		mtu = int(s.configuration.configuration.MTU)
-		configurationAllowsIPv4 = pulseConfigurationAllowsIPVersion(s.configuration, 4)
-		configurationAllowsIPv6 = pulseConfigurationAllowsIPVersion(s.configuration, 6)
-		espAllowsIPv4 = pulseESPAllowsIPVersion(s.configuration.esp, 4)
-		espAllowsIPv6 = pulseESPAllowsIPVersion(s.configuration.esp, 6)
+		configurationAllowsIPv4 = pulseConfigurationAllowsIPVersion(s.configuration, header.IPv4Version)
+		configurationAllowsIPv6 = pulseConfigurationAllowsIPVersion(s.configuration, header.IPv6Version)
+		espAllowsIPv4 = pulseESPAllowsIPVersion(s.configuration.esp, header.IPv4Version)
+		espAllowsIPv6 = pulseESPAllowsIPVersion(s.configuration.esp, header.IPv6Version)
 	}
 	s.access.RUnlock()
 	if closed || !s.ready.Load() || connection == nil || mtu == 0 {
@@ -343,13 +344,13 @@ func (s *pulseSession) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error
 		return nil
 	}
 	for index, packetBuffer := range packetBuffers {
-		version := pulsePacketVersion(packetBuffer.Bytes())
-		configurationAllowsVersion := version == 4 && configurationAllowsIPv4 || version == 6 && configurationAllowsIPv6
-		espAllowsVersion := version == 4 && espAllowsIPv4 || version == 6 && espAllowsIPv6
+		version := header.IPVersion(packetBuffer.Bytes())
+		configurationAllowsVersion := version == header.IPv4Version && configurationAllowsIPv4 || version == header.IPv6Version && configurationAllowsIPv6
+		espAllowsVersion := version == header.IPv4Version && espAllowsIPv4 || version == header.IPv6Version && espAllowsIPv6
 		var validationErr error
 		if packetBuffer.IsEmpty() || packetBuffer.Len() > mtu {
 			validationErr = E.New("data packet has invalid length: ", packetBuffer.Len())
-		} else if version != 4 && version != 6 {
+		} else if version != header.IPv4Version && version != header.IPv6Version {
 			validationErr = E.New("data packet has unknown IP version")
 		} else if !configurationAllowsVersion {
 			validationErr = E.New("data packet uses an unassigned IP family")
@@ -738,7 +739,7 @@ func (s *pulseSession) deliverESP(ctx context.Context, generation uint64, packet
 		packetBuffer.Release()
 		return
 	}
-	version := pulsePacketVersion(packetBuffer.Bytes())
+	version := header.IPVersion(packetBuffer.Bytes())
 	s.access.RLock()
 	allowed := !s.closed && generation == s.espGeneration && s.configuration != nil &&
 		pulseConfigurationAllowsIPVersion(s.configuration, version) &&
@@ -754,17 +755,17 @@ func (s *pulseSession) deliverESP(ctx context.Context, generation uint64, packet
 	s.output.deliver(ctx, packetBuffer)
 }
 
-func pulseESPAllowsIPVersion(configuration *pulseESPConfiguration, version byte) bool {
-	if configuration == nil || (version != 4 && version != 6) {
+func pulseESPAllowsIPVersion(configuration *pulseESPConfiguration, version int) bool {
+	if configuration == nil || (version != header.IPv4Version && version != header.IPv6Version) {
 		return false
 	}
 	if configuration.crossFamily {
 		return true
 	}
 	if configuration.remote.Addr.Is6() {
-		return version == 6
+		return version == header.IPv6Version
 	}
-	return version == 4
+	return version == header.IPv4Version
 }
 
 type pulseESPProbe struct{}
@@ -777,11 +778,11 @@ func (pulseESPProbe) matches(payload []byte) bool {
 	return len(payload) == 1 && payload[0] == 0
 }
 
-func pulseConfigurationAllowsIPVersion(configuration *pulseTunnelConfiguration, version byte) bool {
+func pulseConfigurationAllowsIPVersion(configuration *pulseTunnelConfiguration, version int) bool {
 	switch version {
-	case 4:
+	case header.IPv4Version:
 		return configuration.assignedIPv4.IsValid()
-	case 6:
+	case header.IPv6Version:
 		return configuration.assignedIPv6.IsValid()
 	default:
 		return false

@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -109,10 +110,10 @@ func newAnyConnectCSTPSession(
 		dtlsNegotiation.MasterSecret = append([]byte(nil), negotiated.DTLS.MasterSecret...)
 		dtlsNegotiation.TLSConnection = transport.connection
 		dtlsNegotiation.RequestRekey = session.requestDTLSRekey
-		dtlsNegotiation.MinimumMTU = 576
+		dtlsNegotiation.MinimumMTU = header.IPv4MinimumProcessableDatagramSize
 		for _, address := range negotiated.Configuration.Addresses {
 			if address.Addr().Is6() {
-				dtlsNegotiation.MinimumMTU = 1280
+				dtlsNegotiation.MinimumMTU = header.IPv6MinimumMTU
 				break
 			}
 		}

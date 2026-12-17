@@ -25,6 +25,7 @@ import (
 	"time"
 
 	openconnect "github.com/sagernet/sing-openconnect"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -760,7 +761,7 @@ func exchangeTunnelEcho(
 		if readErr != nil {
 			t.Fatal(E.Cause(readErr, "read AnyConnect tunnel echo"))
 		}
-		if len(response) == 0 || response[0]>>4 != 4 {
+		if header.IPVersion(response) != header.IPv4Version {
 			continue
 		}
 		err = validateIPv4ICMPEchoReply(response, clientAddress, serverAddress, identifier, sequence, payload)

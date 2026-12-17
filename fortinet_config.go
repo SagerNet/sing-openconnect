@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -153,7 +154,7 @@ func (f *fortinetFrontend) fetchTunnelConfiguration(
 		!acceptedAddress.Is4(),
 		pppEncapsulationFortinet,
 	)
-	ipv6Disabled := f.profile.ipv6Disabled || configuration.configuration.MTU < minimumIPv6MTU
+	ipv6Disabled := f.profile.ipv6Disabled || configuration.configuration.MTU < header.IPv6MinimumMTU
 	if ipv6Disabled {
 		configuration.wantIPv6 = false
 		configuration.proposedIPv6 = netip.Prefix{}

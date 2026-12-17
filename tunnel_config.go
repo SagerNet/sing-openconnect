@@ -11,8 +11,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-const minimumIPv6MTU = 1280
-
 type TunnelConfigurationEventReason string
 
 const (

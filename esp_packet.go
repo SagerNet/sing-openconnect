@@ -13,6 +13,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -20,9 +21,7 @@ import (
 const (
 	espFixedHeaderSize    = 8 + aes.BlockSize
 	espMaximumTrailerSize = aes.BlockSize - 1 + 2 + sha256.Size/2
-	espIPv4NextHeader     = 4
 	espLZONextHeader      = 5
-	espIPv6NextHeader     = 41
 )
 
 var (
@@ -248,16 +247,11 @@ func (s *espKeySet) sealBuffer(packetBuffer **buf.Buffer, nextHeader byte) error
 		if len(payload) == 0 {
 			return E.Extend(errESPInvalidDatagram, "empty ESP payload")
 		}
-		switch payload[0] >> 4 {
-		case 4:
-			nextHeader = espIPv4NextHeader
-		case 6:
-			nextHeader = espIPv6NextHeader
-		default:
+		nextHeader = header.IPEncapsulationProtocol(payload)
+		if nextHeader == 0 {
 			return E.Extend(errESPInvalidDatagram, "unknown inner IP version")
 		}
-	}
-	if nextHeader != espIPv4NextHeader && nextHeader != espIPv6NextHeader && nextHeader != espLZONextHeader {
+	} else if nextHeader != header.IPv4EncapsulationProtocolNumber && nextHeader != header.IPv6EncapsulationProtocolNumber && nextHeader != espLZONextHeader {
 		return E.Extend(errESPInvalidDatagram, "unknown next header: ", nextHeader)
 	}
 	if s.outbound.sequence > math.MaxUint32 {
@@ -355,7 +349,7 @@ func (s *espKeySet) openBuffer(packetBuffer *buf.Buffer) (byte, error) {
 		}
 	}
 	nextHeader := plaintext[len(plaintext)-1]
-	if nextHeader != espIPv4NextHeader && nextHeader != espIPv6NextHeader && nextHeader != espLZONextHeader {
+	if nextHeader != header.IPv4EncapsulationProtocolNumber && nextHeader != header.IPv6EncapsulationProtocolNumber && nextHeader != espLZONextHeader {
 		clear(plaintext)
 		return 0, errESPInvalidDatagram
 	}

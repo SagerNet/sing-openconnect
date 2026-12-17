@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -357,17 +358,15 @@ func calculateCSTPRequestMTU(baseMTU uint32, tunnelMTU uint32, remoteAddress net
 	if baseMTU == 0 {
 		baseMTU = cstpDefaultBaseMTU
 	}
-	if baseMTU < 1280 {
-		baseMTU = 1280
-	}
+	baseMTU = max(baseMTU, header.IPv6MinimumMTU)
 	if tunnelMTU != 0 {
 		return baseMTU, tunnelMTU
 	}
-	ipHeaderSize := uint32(20)
+	ipHeaderSize := uint32(header.IPv4MinimumSize)
 	if !remoteAddress.Is4() {
-		ipHeaderSize = 40
+		ipHeaderSize = header.IPv6MinimumSize
 	}
-	overhead := ipHeaderSize + 8 + cstpDTLSOverhead
+	overhead := ipHeaderSize + header.UDPMinimumSize + cstpDTLSOverhead
 	if baseMTU <= overhead {
 		return baseMTU, 1
 	}
@@ -435,11 +434,11 @@ func parseCSTPResponse(
 			return result, E.New("CSTP server did not provide an IPv4 tunnel address")
 		}
 	}
-	minimumMTU := 576
+	minimumMTU := header.IPv4MinimumProcessableDatagramSize
 	if slices.ContainsFunc(result.Configuration.Addresses, func(prefix netip.Prefix) bool {
 		return prefix.Addr().Is6()
 	}) {
-		minimumMTU = 1280
+		minimumMTU = header.IPv6MinimumMTU
 	}
 	if mtu < minimumMTU {
 		return result, E.New("invalid CSTP tunnel MTU: ", mtu)

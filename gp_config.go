@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -393,9 +394,9 @@ func parseGPTunnelConfiguration(
 	if configuredMTU == 0 {
 		result.Configuration.MTU = uint32(calculateGPTunnelMTU(profile.mtu, profile.baseMTU, !authenticatedAddress.Is4(), result.ESP))
 	} else {
-		minimumMTU := uint64(576)
+		minimumMTU := uint64(header.IPv4MinimumProcessableDatagramSize)
 		if assignedIPv6.IsValid() {
-			minimumMTU = 1280
+			minimumMTU = header.IPv6MinimumMTU
 		}
 		if configuredMTU < minimumMTU || configuredMTU > 65535 {
 			if result.ESP != nil {
@@ -437,44 +438,13 @@ func parseGPAssignedAddress(addressText string, netmaskText string, ipv6 bool) (
 		return netip.Addr{}, netip.Prefix{}, E.New("assigned address has the wrong address family: ", address)
 	}
 	if !ipv6 && strings.TrimSpace(netmaskText) != "" {
-		parsedBits, err := parseGPIPv4Netmask(netmaskText)
+		parsedBits, err := parseIPv4NetmaskBits(strings.TrimPrefix(netmaskText, "/"))
 		if err != nil {
 			return netip.Addr{}, netip.Prefix{}, err
 		}
 		bits = parsedBits
 	}
 	return address, netip.PrefixFrom(address, bits), nil
-}
-
-func parseGPIPv4Netmask(value string) (int, error) {
-	value = strings.TrimSpace(strings.TrimPrefix(value, "/"))
-	if !strings.Contains(value, ".") {
-		bits, err := strconv.Atoi(value)
-		if err != nil || bits < 0 || bits > 32 {
-			return 0, E.New("invalid GlobalProtect IPv4 netmask: ", value)
-		}
-		return bits, nil
-	}
-	maskAddress, err := netip.ParseAddr(value)
-	if err != nil || !maskAddress.Is4() {
-		return 0, E.New("invalid GlobalProtect IPv4 netmask: ", value)
-	}
-	bytes := maskAddress.As4()
-	mask := uint32(bytes[0])<<24 | uint32(bytes[1])<<16 | uint32(bytes[2])<<8 | uint32(bytes[3])
-	bits := 0
-	zeroSeen := false
-	for bit := 31; bit >= 0; bit-- {
-		set := mask&(uint32(1)<<uint(bit)) != 0
-		if zeroSeen && set {
-			return 0, E.New("non-contiguous GlobalProtect IPv4 netmask: ", value)
-		}
-		if set {
-			bits++
-		} else {
-			zeroSeen = true
-		}
-	}
-	return bits, nil
 }
 
 func appendGPAddresses(destination *[]netip.Addr, node gpConfigurationXMLNode, maximum int, description string, deduplicate bool) error {
@@ -752,20 +722,18 @@ func calculateGPTunnelMTU(requestedMTU uint32, baseMTU uint32, outerIPv6 bool, c
 	if baseMTU == 0 {
 		baseMTU = gpDefaultBaseMTU
 	}
-	if baseMTU < 1280 {
-		baseMTU = 1280
-	}
+	baseMTU = max(baseMTU, header.IPv6MinimumMTU)
 	mtu := int(requestedMTU)
 	if mtu == 0 {
-		outerHeader := 20
+		outerHeader := header.IPv4MinimumSize
 		if outerIPv6 {
-			outerHeader = 40
+			outerHeader = header.IPv6MinimumSize
 		}
 		mtu = int(baseMTU) - outerHeader
 		if configuration == nil {
-			mtu -= 20
+			mtu -= header.TCPMinimumSize
 		} else {
-			mtu -= 8
+			mtu -= header.UDPMinimumSize
 		}
 	}
 	if configuration == nil {

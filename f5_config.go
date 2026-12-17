@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -135,7 +136,7 @@ func (f *f5Frontend) fetchTunnelConfiguration(
 		!acceptedAddress.Is4(),
 		encapsulation,
 	)
-	ipv6Disabled := f.profile.ipv6Disabled || configuration.configuration.MTU < minimumIPv6MTU
+	ipv6Disabled := f.profile.ipv6Disabled || configuration.configuration.MTU < header.IPv6MinimumMTU
 	if ipv6Disabled {
 		configuration.wantIPv6 = false
 		if !configuration.wantIPv4 {

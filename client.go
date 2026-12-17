@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -19,7 +20,7 @@ const (
 	defaultReconnectTimeout         = 300 * time.Second
 	defaultDataPacketQueueCapacity  = 32
 	defaultCertificateExpiryWarning = 60 * 24 * time.Hour
-	minimumConfiguredMTU            = 576
+	minimumConfiguredMTU            = header.IPv4MinimumProcessableDatagramSize
 )
 
 type Client struct {

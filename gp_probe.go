@@ -6,21 +6,11 @@ import (
 	"encoding/binary"
 	"net/netip"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-const (
-	gpProbeIdentifier   = 0x4747
-	gpIPv4ProbeSize     = 44
-	gpIPv6ProbeSize     = 64
-	gpICMPHeaderSize    = 8
-	gpIPv4HeaderSize    = 20
-	gpIPv6HeaderSize    = 40
-	gpICMPEchoRequest   = 8
-	gpICMPEchoReply     = 0
-	gpICMPv6EchoRequest = 128
-	gpICMPv6EchoReply   = 129
-)
+const gpProbeIdentifier = 0x4747
 
 var gpProbePayload = [16]byte{'m', 'o', 'n', 'i', 't', 'o', 'r', 0, 0, 'p', 'a', 'n', ' ', 'h', 'a', ' '}
 
@@ -35,108 +25,72 @@ func (p gpProbe) build(sequence uint16) ([]byte, error) {
 	if !assigned.IsValid() || !magic.IsValid() || assigned.Is6() != magic.Is6() {
 		return nil, E.New("ESP probe requires matching assigned and magic addresses")
 	}
-	if assigned.Is6() {
-		return p.buildIPv6(sequence, assigned, magic), nil
+	if assigned.Is4() {
+		ip := make(header.IPv4, header.IPv4MinimumSize+header.ICMPv4MinimumSize+len(gpProbePayload))
+		ip.Encode(&header.IPv4Fields{
+			TotalLength: uint16(len(ip)),
+			ID:          gpProbeIdentifier,
+			Flags:       header.IPv4FlagDontFragment,
+			TTL:         64,
+			Protocol:    uint8(header.ICMPv4ProtocolNumber),
+			SrcAddr:     assigned,
+			DstAddr:     magic,
+		})
+		ip.SetChecksum(^ip.CalculateChecksum())
+		icmp := header.ICMPv4(ip.Payload())
+		icmp.SetType(header.ICMPv4Echo)
+		icmp.SetIdent(gpProbeIdentifier)
+		icmp.SetSequence(sequence)
+		copy(icmp.Payload(), gpProbePayload[:])
+		icmp.SetChecksum(header.ICMPv4Checksum(icmp, 0))
+		return ip, nil
 	}
-	return p.buildIPv4(sequence, assigned, magic), nil
-}
-
-func (p gpProbe) buildIPv4(sequence uint16, assigned netip.Addr, magic netip.Addr) []byte {
-	packet := make([]byte, gpIPv4ProbeSize)
-	packet[0] = 0x45
-	binary.BigEndian.PutUint16(packet[2:], gpIPv4ProbeSize)
-	binary.BigEndian.PutUint16(packet[4:], gpProbeIdentifier)
-	binary.BigEndian.PutUint16(packet[6:], 0x4000)
-	packet[8] = 64
-	packet[9] = 1
-	assignedBytes := assigned.As4()
-	magicBytes := magic.As4()
-	copy(packet[12:16], assignedBytes[:])
-	copy(packet[16:20], magicBytes[:])
-	binary.BigEndian.PutUint16(packet[10:], gpInternetChecksum(packet[:gpIPv4HeaderSize], 0))
-	icmp := packet[gpIPv4HeaderSize:]
-	icmp[0] = gpICMPEchoRequest
-	binary.BigEndian.PutUint16(icmp[4:], gpProbeIdentifier)
-	binary.BigEndian.PutUint16(icmp[6:], sequence)
-	copy(icmp[gpICMPHeaderSize:], gpProbePayload[:])
-	binary.BigEndian.PutUint16(icmp[2:], gpInternetChecksum(icmp, 0))
-	return packet
-}
-
-func (p gpProbe) buildIPv6(sequence uint16, assigned netip.Addr, magic netip.Addr) []byte {
-	packet := make([]byte, gpIPv6ProbeSize)
-	packet[0] = 0x60
-	binary.BigEndian.PutUint16(packet[4:], uint16(gpICMPHeaderSize+len(gpProbePayload)))
-	packet[6] = 58
-	packet[7] = 128
-	assignedBytes := assigned.As16()
-	magicBytes := magic.As16()
-	copy(packet[8:24], assignedBytes[:])
-	copy(packet[24:40], magicBytes[:])
-	icmp := packet[gpIPv6HeaderSize:]
-	icmp[0] = gpICMPv6EchoRequest
-	identifier := make([]byte, 2)
-	_, err := rand.Read(identifier)
-	if err != nil {
-		binary.BigEndian.PutUint16(identifier, gpProbeIdentifier)
-	}
-	copy(icmp[4:6], identifier)
-	binary.BigEndian.PutUint16(icmp[6:], sequence)
-	copy(icmp[gpICMPHeaderSize:], gpProbePayload[:])
-	pseudoSum := gpChecksumWords(packet[8:40], 0)
-	pseudoSum += uint32(len(icmp))
-	pseudoSum += 58
-	binary.BigEndian.PutUint16(icmp[2:], gpInternetChecksum(icmp, pseudoSum))
-	return packet
+	const payloadLength = header.ICMPv6EchoMinimumSize + len(gpProbePayload)
+	ip := make(header.IPv6, header.IPv6MinimumSize+payloadLength)
+	ip.Encode(&header.IPv6Fields{
+		PayloadLength:     uint16(payloadLength),
+		TransportProtocol: header.ICMPv6ProtocolNumber,
+		HopLimit:          128,
+		SrcAddr:           assigned,
+		DstAddr:           magic,
+	})
+	var identifier [2]byte
+	_, _ = rand.Read(identifier[:])
+	icmp := header.ICMPv6(ip.Payload())
+	icmp.SetType(header.ICMPv6EchoRequest)
+	icmp.SetIdent(binary.BigEndian.Uint16(identifier[:]))
+	icmp.SetSequence(sequence)
+	copy(icmp.Payload(), gpProbePayload[:])
+	icmp.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+		Header: icmp,
+		Src:    ip.SourceAddressSlice(),
+		Dst:    ip.DestinationAddressSlice(),
+	}))
+	return ip, nil
 }
 
 func (p gpProbe) matches(packet []byte) bool {
 	magic := p.magic.Unmap()
-	if !magic.IsValid() || len(packet) == 0 {
-		return false
-	}
-	switch packet[0] >> 4 {
-	case 4:
-		if !magic.Is4() || len(packet) < gpIPv4HeaderSize+1 || packet[9] != 1 {
+	switch header.IPVersion(packet) {
+	case header.IPv4Version:
+		ip := header.IPv4(packet)
+		if len(ip) < header.IPv4MinimumSize || ip.TransportProtocol() != header.ICMPv4ProtocolNumber || ip.SourceAddr() != magic {
 			return false
 		}
-		magicBytes := magic.As4()
-		if !bytes.Equal(packet[12:16], magicBytes[:]) {
+		offset := int(ip.HeaderLength())
+		if offset < header.IPv4MinimumSize || len(ip) < offset+header.ICMPv4MinimumSize {
 			return false
 		}
-		headerSize := int(packet[0]&0x0f) * 4
-		payloadOffset := headerSize + gpICMPHeaderSize
-		return headerSize >= gpIPv4HeaderSize && len(packet) >= payloadOffset+len(gpProbePayload) &&
-			packet[headerSize] == gpICMPEchoReply && bytes.Equal(packet[payloadOffset:payloadOffset+len(gpProbePayload)], gpProbePayload[:])
-	case 6:
-		if !magic.Is6() || len(packet) < gpIPv6HeaderSize+1 || packet[6] != 58 {
+		icmp := header.ICMPv4(ip[offset:])
+		return icmp.Type() == header.ICMPv4EchoReply && bytes.HasPrefix(icmp.Payload(), gpProbePayload[:])
+	case header.IPv6Version:
+		ip := header.IPv6(packet)
+		if len(ip) < header.IPv6MinimumSize+header.ICMPv6EchoMinimumSize || ip.TransportProtocol() != header.ICMPv6ProtocolNumber || ip.SourceAddr() != magic {
 			return false
 		}
-		magicBytes := magic.As16()
-		payloadOffset := gpIPv6HeaderSize + gpICMPHeaderSize
-		return bytes.Equal(packet[8:24], magicBytes[:]) && len(packet) >= payloadOffset+len(gpProbePayload) &&
-			packet[gpIPv6HeaderSize] == gpICMPv6EchoReply && bytes.Equal(packet[payloadOffset:payloadOffset+len(gpProbePayload)], gpProbePayload[:])
+		icmp := header.ICMPv6(ip[header.IPv6MinimumSize:])
+		return icmp.Type() == header.ICMPv6EchoReply && bytes.HasPrefix(icmp.Payload(), gpProbePayload[:])
 	default:
 		return false
 	}
-}
-
-func gpInternetChecksum(data []byte, initial uint32) uint16 {
-	sum := gpChecksumWords(data, initial)
-	for sum > 0xffff {
-		sum = sum>>16 + sum&0xffff
-	}
-	return ^uint16(sum)
-}
-
-func gpChecksumWords(data []byte, initial uint32) uint32 {
-	sum := initial
-	for len(data) >= 2 {
-		sum += uint32(binary.BigEndian.Uint16(data))
-		data = data[2:]
-	}
-	if len(data) == 1 {
-		sum += uint32(data[0]) << 8
-	}
-	return sum
 }

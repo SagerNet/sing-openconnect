@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -133,9 +134,9 @@ func readPulseConfiguration(
 			return nil, markTerminal(E.New("server did not provide an IPv4 tunnel address"))
 		}
 	}
-	minimumMTU := uint32(576)
+	minimumMTU := uint32(header.IPv4MinimumProcessableDatagramSize)
 	if accumulator.assignedIPv6.IsValid() {
-		minimumMTU = 1280
+		minimumMTU = header.IPv6MinimumMTU
 	}
 	if accumulator.configuration.MTU < minimumMTU || accumulator.configuration.MTU > 65535 {
 		destroyPulseESPConfiguration(espConfiguration)
@@ -551,9 +552,9 @@ func parsePulseESPConfiguration(
 	if fallback <= 0 {
 		fallback = pulseDefaultESPAttemptPeriod
 	}
-	probeNextHeader := byte(espIPv4NextHeader)
+	probeNextHeader := byte(header.IPv4EncapsulationProtocolNumber)
 	if acceptedAddress.Is6() {
-		probeNextHeader = espIPv6NextHeader
+		probeNextHeader = header.IPv6EncapsulationProtocolNumber
 	}
 	configuration := &pulseESPConfiguration{
 		remote: M.ParseSocksaddrHostPort(acceptedAddress.String(), accumulator.espPort),
@@ -600,11 +601,4 @@ func destroyPulseESPConfiguration(configuration *pulseESPConfiguration) {
 	clear(configuration.keyConfiguration.Inbound.EncryptionKey)
 	clear(configuration.keyConfiguration.Inbound.AuthenticationKey)
 	configuration.keyConfiguration = espKeySetConfig{}
-}
-
-func pulsePacketVersion(payload []byte) byte {
-	if len(payload) == 0 {
-		return 0
-	}
-	return payload[0] >> 4
 }

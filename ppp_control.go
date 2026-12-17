@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"net/netip"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -189,31 +190,23 @@ func randomPPPMagic() ([4]byte, error) {
 }
 
 func pppIPv4FromBytes(value []byte) (netip.Addr, error) {
-	if len(value) != 4 {
+	if len(value) != header.IPv4AddressSize {
 		return netip.Addr{}, E.New("invalid PPP IPv4 option length: ", len(value))
 	}
-	var address [4]byte
-	copy(address[:], value)
-	return netip.AddrFrom4(address), nil
+	return netip.AddrFrom4([header.IPv4AddressSize]byte(value)), nil
 }
 
 func pppIPv6FromInterfaceID(value []byte) (netip.Addr, error) {
-	if len(value) != 8 {
+	if len(value) != header.IIDSize {
 		return netip.Addr{}, E.New("invalid PPP IPv6 interface identifier length: ", len(value))
 	}
-	var address [16]byte
-	address[0] = 0xfe
-	address[1] = 0x80
-	copy(address[8:], value)
-	return netip.AddrFrom16(address), nil
+	return header.LinkLocalAddrWithIID([header.IIDSize]byte(value)), nil
 }
 
-func pppInterfaceID(address netip.Addr) [8]byte {
-	var identifier [8]byte
+func pppInterfaceID(address netip.Addr) [header.IIDSize]byte {
 	if !address.Is6() {
-		return identifier
+		return [header.IIDSize]byte{}
 	}
 	bytes16 := address.As16()
-	copy(identifier[:], bytes16[8:])
-	return identifier
+	return [header.IIDSize]byte(bytes16[header.IIDOffsetInIPv6Address:])
 }

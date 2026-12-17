@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -240,7 +241,7 @@ func (s *ncSession) startInitialESP() *espChannel {
 		DPD:             espConfiguration.dpd,
 		Logger:          s.profile.logger,
 		Deliver:         s.deliverESPData,
-		ProbeNextHeader: espIPv4NextHeader,
+		ProbeNextHeader: header.IPv4EncapsulationProtocolNumber,
 		AcceptLZO:       true,
 		BuildProbe: func(_ uint16) ([]byte, error) {
 			return []byte{0}, nil
@@ -477,10 +478,6 @@ func (s *ncSession) deliverTLSData(packetBuffer *buf.Buffer) error {
 			packetBuffer.Release()
 			return markTerminal(err)
 		}
-		if packetLength > len(payload) {
-			packetBuffer.Release()
-			return markTerminal(E.New("oNCP KMP 300 contains a truncated IPv4 packet"))
-		}
 		if packetLength == packetBuffer.Len() {
 			s.output.deliver(s.ctx, packetBuffer)
 			return nil
@@ -509,14 +506,14 @@ func (s *ncSession) deliverESPData(ctx context.Context, packetBuffer *buf.Buffer
 }
 
 func validateNCONCPIPv4Packet(payload []byte, exact bool) (int, error) {
-	if len(payload) < 20 || payload[0]>>4 != 4 {
+	if len(payload) < header.IPv4MinimumSize || header.IPVersion(payload) != header.IPv4Version {
 		return 0, E.Extend(ErrProtocolNotSupported, "oNCP supports IPv4 packets only")
 	}
-	headerLength := int(payload[0]&0x0f) * 4
-	packetLength := int(binary.BigEndian.Uint16(payload[2:4]))
-	if headerLength < 20 || packetLength < headerLength || packetLength > len(payload) {
+	ip := header.IPv4(payload)
+	if !ip.IsValid(len(payload)) {
 		return 0, E.New("oNCP IPv4 packet length is invalid")
 	}
+	packetLength := int(ip.TotalLength())
 	if exact && packetLength != len(payload) {
 		return 0, E.New("ESP IPv4 packet has trailing bytes")
 	}

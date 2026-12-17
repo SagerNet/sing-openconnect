@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
@@ -572,7 +573,7 @@ func parseNCONCPConfigurationPayload(payload []byte) (*ncTunnelConfiguration, nc
 			offset += attributeLength
 		}
 	}
-	if !assignedIPv4.IsValid() || !netmask.IsValid() || configuration.configuration.MTU < 576 || configuration.configuration.MTU > 65535 {
+	if !assignedIPv4.IsValid() || !netmask.IsValid() || configuration.configuration.MTU < header.IPv4MinimumProcessableDatagramSize || configuration.configuration.MTU > 65535 {
 		return nil, espParameters, markTerminal(E.New("oNCP server returned insufficient IPv4 tunnel configuration"))
 	}
 	prefix, err := ncIPv4Prefix(assignedIPv4, netmask)
@@ -900,14 +901,14 @@ func encodeNCONCPESPResponse(clientSPI uint32, encryptionKey []byte, authenticat
 }
 
 func isNCONCPStandaloneDataRecord(record []byte) bool {
-	if len(record) < ncONCPKMPHeaderSize+20 {
+	if len(record) < ncONCPKMPHeaderSize+header.IPv4MinimumSize {
 		return false
 	}
 	messageType, payloadLength, err := parseNCONCPKMPHeader(record[:ncONCPKMPHeaderSize], false)
 	if err != nil {
 		return false
 	}
-	return messageType == ncONCPKMPData && payloadLength+ncONCPKMPHeaderSize == len(record) && record[ncONCPKMPHeaderSize]>>4 == 4
+	return messageType == ncONCPKMPData && payloadLength+ncONCPKMPHeaderSize == len(record) && header.IPVersion(record[ncONCPKMPHeaderSize:]) == header.IPv4Version
 }
 
 func readNCONCPHTTPHeader(reader *bufio.Reader) (int, http.Header, error) {
