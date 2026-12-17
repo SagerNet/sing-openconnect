@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -29,15 +30,13 @@ func calculatePPPTunnelMTU(requestedMTU uint32, baseMTU uint32, outerIPv6 bool, 
 	if baseMTU == 0 {
 		baseMTU = pppDefaultBaseMTU
 	}
-	if baseMTU < minimumIPv6MTU {
-		baseMTU = minimumIPv6MTU
-	}
+	baseMTU = max(baseMTU, header.IPv6MinimumMTU)
 	if mtu == 0 {
-		outerIPHeaderSize := 20
+		outerIPHeaderSize := header.IPv4MinimumSize
 		if outerIPv6 {
-			outerIPHeaderSize = 40
+			outerIPHeaderSize = header.IPv6MinimumSize
 		}
-		mtu = int(baseMTU) - outerIPHeaderSize - 20
+		mtu = int(baseMTU) - outerIPHeaderSize - header.TCPMinimumSize
 	}
 	overhead := 5
 	switch encapsulation {
@@ -493,13 +492,13 @@ func (l *pppLink) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error {
 			break
 		}
 		var protocol uint16
-		switch packetBuffer.Byte(0) >> 4 {
-		case 4:
+		switch header.IPVersion(packetBuffer.Bytes()) {
+		case header.IPv4Version:
 			if !l.wantIPv4 {
 				validationErr = E.Extend(ErrProtocolNotSupported, "PPP IPv4 data on an IPv6-only link")
 			}
 			protocol = pppProtocolIPv4
-		case 6:
+		case header.IPv6Version:
 			if !l.wantIPv6 {
 				validationErr = E.Extend(ErrProtocolNotSupported, "PPP IPv6 data on an IPv4-only link")
 			}

@@ -3,7 +3,6 @@ package test
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/hex"
 	"net"
 	"net/netip"
@@ -12,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/checksum"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -79,25 +80,23 @@ func buildIPv4ICMPEchoRequest(
 	if !sourceAddress.Is4() || !destinationAddress.Is4() {
 		t.Fatalf("ICMP echo requires IPv4 addresses: source=%s destination=%s", sourceAddress, destinationAddress)
 	}
-	icmpMessage := make([]byte, 8+len(payload))
-	icmpMessage[0] = 8
-	binary.BigEndian.PutUint16(icmpMessage[4:6], identifier)
-	binary.BigEndian.PutUint16(icmpMessage[6:8], sequence)
-	copy(icmpMessage[8:], payload)
-	binary.BigEndian.PutUint16(icmpMessage[2:4], internetChecksum(icmpMessage))
-	packet := make([]byte, 20+len(icmpMessage))
-	packet[0] = 0x45
-	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
-	binary.BigEndian.PutUint16(packet[4:6], identifier)
-	packet[8] = 64
-	packet[9] = 1
-	sourceBytes := sourceAddress.As4()
-	destinationBytes := destinationAddress.As4()
-	copy(packet[12:16], sourceBytes[:])
-	copy(packet[16:20], destinationBytes[:])
-	binary.BigEndian.PutUint16(packet[10:12], internetChecksum(packet[:20]))
-	copy(packet[20:], icmpMessage)
-	return packet
+	ip := make(header.IPv4, header.IPv4MinimumSize+header.ICMPv4MinimumSize+len(payload))
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(ip)),
+		ID:          identifier,
+		TTL:         64,
+		Protocol:    uint8(header.ICMPv4ProtocolNumber),
+		SrcAddr:     sourceAddress,
+		DstAddr:     destinationAddress,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	icmp := header.ICMPv4(ip.Payload())
+	icmp.SetType(header.ICMPv4Echo)
+	icmp.SetIdent(identifier)
+	icmp.SetSequence(sequence)
+	copy(icmp.Payload(), payload)
+	icmp.SetChecksum(header.ICMPv4Checksum(icmp, 0))
+	return ip
 }
 
 func validateIPv4ICMPEchoReply(
@@ -108,65 +107,34 @@ func validateIPv4ICMPEchoReply(
 	sequence uint16,
 	payload []byte,
 ) error {
-	if len(packet) < 28 {
-		return E.New("IPv4 ICMP echo reply is too short: ", len(packet))
+	ip := header.IPv4(packet)
+	if !ip.IsValid(len(ip)) || int(ip.TotalLength()) != len(ip) {
+		return E.New("ICMP echo reply has invalid IPv4 header or length")
 	}
-	if packet[0]>>4 != 4 {
-		return E.New("ICMP echo reply has unexpected IP version: ", packet[0]>>4)
+	if ip.TransportProtocol() != header.ICMPv4ProtocolNumber {
+		return E.New("IPv4 echo reply has unexpected protocol: ", ip.Protocol())
 	}
-	headerLength := int(packet[0]&0x0f) * 4
-	if headerLength < 20 || headerLength > len(packet) {
-		return E.New("ICMP echo reply has invalid IPv4 header length: ", headerLength)
-	}
-	totalLength := int(binary.BigEndian.Uint16(packet[2:4]))
-	if totalLength != len(packet) {
-		return E.New("ICMP echo reply length mismatch: header=", totalLength, " packet=", len(packet))
-	}
-	if packet[9] != 1 {
-		return E.New("IPv4 echo reply has unexpected protocol: ", packet[9])
-	}
-	if internetChecksum(packet[:headerLength]) != 0 {
+	if !ip.IsChecksumValid() {
 		return E.New("IPv4 echo reply has invalid header checksum")
 	}
-	sourceBytes := [4]byte{packet[12], packet[13], packet[14], packet[15]}
-	destinationBytes := [4]byte{packet[16], packet[17], packet[18], packet[19]}
-	sourceAddress := netip.AddrFrom4(sourceBytes)
-	destinationAddress := netip.AddrFrom4(destinationBytes)
-	if sourceAddress != serverAddress || destinationAddress != clientAddress {
-		return E.New("IPv4 echo reply has unexpected addresses: source=", sourceAddress, " destination=", destinationAddress)
+	if ip.SourceAddr() != serverAddress || ip.DestinationAddr() != clientAddress {
+		return E.New("IPv4 echo reply has unexpected addresses: source=", ip.SourceAddr(), " destination=", ip.DestinationAddr())
 	}
-	icmpMessage := packet[headerLength:]
-	if len(icmpMessage) != 8+len(payload) {
-		return E.New("ICMP echo reply has unexpected length: ", len(icmpMessage))
+	icmp := header.ICMPv4(ip.Payload())
+	if len(icmp) != header.ICMPv4MinimumSize+len(payload) {
+		return E.New("ICMP echo reply has unexpected length: ", len(icmp))
 	}
-	if internetChecksum(icmpMessage) != 0 {
+	if checksum.Checksum(icmp, 0) != 0xffff {
 		return E.New("ICMP echo reply has invalid checksum")
 	}
-	if icmpMessage[0] != 0 || icmpMessage[1] != 0 {
-		return E.New("unexpected ICMP echo reply type/code: ", icmpMessage[0], "/", icmpMessage[1])
+	if icmp.Type() != header.ICMPv4EchoReply || icmp.Code() != 0 {
+		return E.New("unexpected ICMP echo reply type/code: ", icmp.Type(), "/", icmp.Code())
 	}
-	replyIdentifier := binary.BigEndian.Uint16(icmpMessage[4:6])
-	replySequence := binary.BigEndian.Uint16(icmpMessage[6:8])
-	if replyIdentifier != identifier || replySequence != sequence {
-		return E.New("ICMP echo reply identifier/sequence mismatch: ", replyIdentifier, "/", replySequence)
+	if icmp.Ident() != identifier || icmp.Sequence() != sequence {
+		return E.New("ICMP echo reply identifier/sequence mismatch: ", icmp.Ident(), "/", icmp.Sequence())
 	}
-	if !bytes.Equal(icmpMessage[8:], payload) {
-		return E.New("ICMP echo reply payload mismatch: ", hex.EncodeToString(icmpMessage[8:]))
+	if !bytes.Equal(icmp.Payload(), payload) {
+		return E.New("ICMP echo reply payload mismatch: ", hex.EncodeToString(icmp.Payload()))
 	}
 	return nil
-}
-
-func internetChecksum(data []byte) uint16 {
-	var sum uint32
-	for len(data) >= 2 {
-		sum += uint32(binary.BigEndian.Uint16(data[:2]))
-		data = data[2:]
-	}
-	if len(data) == 1 {
-		sum += uint32(data[0]) << 8
-	}
-	for sum>>16 != 0 {
-		sum = sum&0xffff + sum>>16
-	}
-	return ^uint16(sum)
 }

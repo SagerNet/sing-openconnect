@@ -6,6 +6,7 @@ import (
 	"io"
 	"sync"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 
@@ -217,9 +218,9 @@ func (s *anyConnectDeflateState) decompress(payload []byte, maximumPayloadSize i
 				decompressedPacket.Release()
 				return nil, E.New("decompressed deflate packet exceeds receive limit: ", expectedSize)
 			}
-			if decompressedPacket.Len() > expectedSize {
+			if actualSize := decompressedPacket.Len(); expectedSize > 0 && actualSize > expectedSize {
 				decompressedPacket.Release()
-				return nil, E.New("decompressed deflate packet exceeds its IP length: ", decompressedPacket.Len(), " > ", expectedSize)
+				return nil, E.New("decompressed deflate packet exceeds its IP length: ", actualSize, " > ", expectedSize)
 			}
 		}
 	}
@@ -254,27 +255,23 @@ func anyConnectIPPacketSize(payload []byte) (int, error) {
 	if len(payload) == 0 {
 		return 0, nil
 	}
-	switch payload[0] >> 4 {
-	case 4:
-		if len(payload) < 4 {
+	switch version := header.IPVersion(payload); version {
+	case header.IPv4Version:
+		if len(payload) < header.IPv4TotalLenOffset+2 {
 			return 0, nil
 		}
-		packetSize := int(binary.BigEndian.Uint16(payload[2:4]))
-		if packetSize < 20 {
+		packetSize := int(header.IPv4(payload).TotalLength())
+		if packetSize < header.IPv4MinimumSize {
 			return 0, E.New("invalid decompressed IPv4 packet length: ", packetSize)
 		}
 		return packetSize, nil
-	case 6:
-		if len(payload) < 6 {
+	case header.IPv6Version:
+		if len(payload) < header.IPv6PayloadLenOffset+2 {
 			return 0, nil
 		}
-		packetSize := 40 + int(binary.BigEndian.Uint16(payload[4:6]))
-		if packetSize < 40 {
-			return 0, E.New("invalid decompressed IPv6 packet length: ", packetSize)
-		}
-		return packetSize, nil
+		return header.IPv6MinimumSize + int(header.IPv6(payload).PayloadLength()), nil
 	default:
-		return 0, E.New("invalid decompressed IP version: ", payload[0]>>4)
+		return 0, E.New("invalid decompressed IP version: ", version)
 	}
 }
 

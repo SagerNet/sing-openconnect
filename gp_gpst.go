@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -23,8 +24,6 @@ import (
 const (
 	gpstFrameHeaderSize      = 16
 	gpstFrameMagic           = 0x1a2b3c4d
-	gpstIPv4EtherType        = 0x0800
-	gpstIPv6EtherType        = 0x86dd
 	gpstMaximumStatusLine    = 1024
 	gpstMinimumReceiveBuffer = 16384
 )
@@ -166,11 +165,11 @@ func (c *gpstChannel) WriteDataPacketBuffers(packetBuffers []*buf.Buffer) error 
 			return E.New("GPST data packet exceeds negotiated MTU: ", packetBuffer.Len(), " > ", c.config.MTU)
 		}
 		var etherType uint16
-		switch packetBuffer.Byte(0) >> 4 {
-		case 4:
-			etherType = gpstIPv4EtherType
-		case 6:
-			etherType = gpstIPv6EtherType
+		switch header.IPVersion(packetBuffer.Bytes()) {
+		case header.IPv4Version:
+			etherType = uint16(header.IPv4ProtocolNumber)
+		case header.IPv6Version:
+			etherType = uint16(header.IPv6ProtocolNumber)
 		default:
 			c.writeAccess.Unlock()
 			return E.New("GPST data packet has an unknown IP version")
@@ -325,7 +324,7 @@ func readGPSTHTTPStatus(connection net.Conn, prefix []byte) (int, error) {
 func (c *gpstChannel) readLoop() {
 	defer c.waitGroup.Done()
 	maximumPayloadSize := max(c.config.MTU, gpstMinimumReceiveBuffer)
-	header := make([]byte, gpstFrameHeaderSize)
+	frameHeader := make([]byte, gpstFrameHeaderSize)
 	for {
 		c.lifecycleAccess.RLock()
 		connection := c.connection
@@ -333,16 +332,16 @@ func (c *gpstChannel) readLoop() {
 		if connection == nil {
 			return
 		}
-		_, err := io.ReadFull(connection, header)
+		_, err := io.ReadFull(connection, frameHeader)
 		if err != nil {
 			c.finishRead(err)
 			return
 		}
-		magic := binary.BigEndian.Uint32(header)
-		etherType := binary.BigEndian.Uint16(header[4:])
-		payloadLength := int(binary.BigEndian.Uint16(header[6:]))
-		one := binary.LittleEndian.Uint32(header[8:])
-		zero := binary.LittleEndian.Uint32(header[12:])
+		magic := binary.BigEndian.Uint32(frameHeader)
+		etherType := binary.BigEndian.Uint16(frameHeader[4:])
+		payloadLength := int(binary.BigEndian.Uint16(frameHeader[6:]))
+		one := binary.LittleEndian.Uint32(frameHeader[8:])
+		zero := binary.LittleEndian.Uint32(frameHeader[12:])
 		if magic != gpstFrameMagic {
 			c.terminate(E.Extend(ErrProtocolNotSupported, "received unknown GPST frame magic"))
 			return
@@ -365,7 +364,7 @@ func (c *gpstChannel) readLoop() {
 			if (one != 0 || zero != 0) && c.config.Logger != nil {
 				c.config.Logger.DebugContext(c.ctx, "Ignoring non-zero GPST DPD/keepalive trailer")
 			}
-		case gpstIPv4EtherType, gpstIPv6EtherType:
+		case uint16(header.IPv4ProtocolNumber), uint16(header.IPv6ProtocolNumber):
 			if (one != 1 || zero != 0) && c.config.Logger != nil {
 				c.config.Logger.DebugContext(c.ctx, "Accepting GPST data frame with a non-standard trailer")
 			}
