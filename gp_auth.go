@@ -27,7 +27,10 @@ const (
 	gpUsernameSubmissionKey          = "gp:user"
 	gpSecretSubmissionKey            = "gp:secret"
 	gpGatewaySubmissionKey           = "gp:gateway"
+	gpSAMLUsernameHeader             = "saml-username"
 )
+
+var gpSAMLCookieHeaders = []string{"prelogin-cookie", "portal-userauthcookie"}
 
 type gpInterface uint8
 
@@ -330,8 +333,11 @@ func (a *gpAuthentication) processSAMLPrelogin(prelogin gpPreloginForm) (obtaine
 		FormID:  gpAuthenticationFormID,
 		Message: a.currentForm.message,
 		Browser: &BrowserRequest{
-			URL:         browserURL,
-			HeaderNames: []string{"saml-username", "prelogin-cookie", "portal-userauthcookie"},
+			URL: browserURL,
+			Headers: &BrowserHeaders{
+				Required:     []string{gpSAMLUsernameHeader},
+				Alternatives: gpSAMLCookieHeaders,
+			},
 		},
 	}, nil
 }
@@ -343,12 +349,13 @@ func (a *gpAuthentication) advanceSAML(
 	if response.BrowserResult == nil {
 		return nil, nil, ErrInvalidBrowserAuthentication
 	}
-	username := gpBrowserHeader(response.BrowserResult.Header, "saml-username")
-	secretName := "prelogin-cookie"
-	secretValue := gpBrowserHeader(response.BrowserResult.Header, secretName)
-	if secretValue == "" {
-		secretName = "portal-userauthcookie"
-		secretValue = gpBrowserHeader(response.BrowserResult.Header, secretName)
+	username := gpBrowserHeader(response.BrowserResult.Header, gpSAMLUsernameHeader)
+	var secretName, secretValue string
+	for _, name := range gpSAMLCookieHeaders {
+		if value := gpBrowserHeader(response.BrowserResult.Header, name); value != "" {
+			secretName, secretValue = name, value
+			break
+		}
 	}
 	if username == "" || secretValue == "" {
 		return nil, nil, E.Errors(ErrInvalidBrowserAuthentication, E.New("SAML browser result omitted saml-username or authentication cookie headers"))
@@ -507,7 +514,6 @@ func (a *gpAuthentication) selectConfiguredGateway(ctx context.Context) (obtaine
 			Name:          "gateway",
 			Label:         "GATEWAY:",
 			Kind:          AuthFormFieldSelect,
-			Value:         a.gatewayChoices[0].formValue,
 			Options:       options,
 			CacheKey:      authCacheAuthGroup,
 		}},

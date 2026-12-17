@@ -56,12 +56,25 @@ type AuthFormChoice struct {
 }
 
 type BrowserRequest struct {
-	URL                 string
-	FinalURL            string
-	CallbackURLPrefixes []string
-	CookieNames         []string
-	EarlyCookieNames    []string
-	HeaderNames         []string
+	URL      string
+	Callback *BrowserCallback
+	Cookies  *BrowserCookies
+	Headers  *BrowserHeaders
+}
+
+type BrowserCallback struct {
+	Prefixes []string
+}
+
+type BrowserCookies struct {
+	FinalURL   string
+	Names      []string
+	EarlyNames []string
+}
+
+type BrowserHeaders struct {
+	Required     []string
+	Alternatives []string
 }
 
 type BrowserCookie struct {
@@ -74,14 +87,6 @@ type BrowserResult struct {
 	Cookies  []BrowserCookie
 	Header   http.Header
 }
-
-type browserAuthenticationMode uint8
-
-const (
-	browserAuthenticationModeCallback browserAuthenticationMode = iota + 1
-	browserAuthenticationModeCookies
-	browserAuthenticationModeHeaders
-)
 
 type AuthResponse struct {
 	Form    *AuthFormResponse
@@ -126,7 +131,6 @@ type authChallenges struct {
 
 type pendingAuthChallenge struct {
 	challenge         AuthChallenge
-	browserMode       browserAuthenticationMode
 	response          chan AuthResponse
 	closeContinuation func() error
 }
@@ -161,7 +165,7 @@ func (c *Client) CompleteAuthChallenge(id string, response AuthResponse) error {
 		return ErrNoPendingAuthChallenge
 	}
 	if pending.challenge.Browser != nil {
-		if err := validateBrowserResponse(pending.challenge.Browser, pending.browserMode, response); err != nil {
+		if err := validateBrowserResponse(pending.challenge.Browser, response); err != nil {
 			return err
 		}
 	} else {
@@ -220,13 +224,6 @@ func (c *authChallenges) wait(ctx context.Context, challenge AuthChallenge, clos
 		challenge:         challenge,
 		response:          make(chan AuthResponse, 1),
 		closeContinuation: closeContinuation,
-	}
-	if challenge.Browser != nil {
-		mode, err := validateBrowserRequest(challenge.Browser)
-		if err != nil {
-			return AuthResponse{}, markTerminal(err)
-		}
-		pending.browserMode = mode
 	}
 	pending.challenge.ID = strconv.FormatUint(authChallengeIdentifier.Add(1), 10)
 	c.access.Lock()
@@ -299,7 +296,8 @@ func (a *clientAuthentication) answerRequest(ctx context.Context, request authen
 		if kind != AuthFormFieldText && kind != AuthFormFieldPassword && kind != AuthFormFieldSelect {
 			return nil, markTerminal(E.New("unsupported openconnect authentication field kind: ", kind))
 		}
-		if kind == AuthFormFieldSelect && automatic && !authFormChoiceContains(field.Options, fieldValue) {
+		if kind == AuthFormFieldSelect && !authFormChoiceContains(field.Options, fieldValue) {
+			fieldValue = field.Options[0].Value
 			automatic = false
 		}
 		if automatic && field.Automatic == nil {
@@ -358,90 +356,35 @@ func (a *clientAuthentication) answerRequest(ctx context.Context, request authen
 	return response, nil
 }
 
-func validateBrowserRequest(request *BrowserRequest) (browserAuthenticationMode, error) {
-	if request.URL == "" {
-		return 0, E.New("openconnect browser request omitted its URL")
-	}
-	callbackMode := len(request.CallbackURLPrefixes) > 0
-	cookieMode := request.FinalURL != "" || len(request.CookieNames) > 0 || len(request.EarlyCookieNames) > 0
-	headerMode := len(request.HeaderNames) > 0
-	modeCount := 0
-	for _, enabled := range []bool{callbackMode, cookieMode, headerMode} {
-		if enabled {
-			modeCount++
-		}
-	}
-	if modeCount != 1 {
-		return 0, E.New("openconnect browser request must select exactly one completion mode")
-	}
-	if callbackMode {
-		if request.FinalURL != "" || len(request.CookieNames) != 0 || len(request.EarlyCookieNames) != 0 || len(request.HeaderNames) != 0 {
-			return 0, E.New("openconnect callback browser request contains fields from another completion mode")
-		}
-		if invalidStringList(request.CallbackURLPrefixes, false) {
-			return 0, E.New("openconnect callback browser request contains an empty or duplicate URL prefix")
-		}
-		return browserAuthenticationModeCallback, nil
-	}
-	if cookieMode {
-		if request.FinalURL == "" || len(request.CookieNames) == 0 || len(request.CallbackURLPrefixes) != 0 || len(request.HeaderNames) != 0 {
-			return 0, E.New("openconnect cookie browser request requires only a final URL and cookie names")
-		}
-		if invalidStringList(request.CookieNames, false) {
-			return 0, E.New("openconnect cookie browser request contains an empty or duplicate cookie name")
-		}
-		if invalidStringList(request.EarlyCookieNames, false) {
-			return 0, E.New("openconnect cookie browser request contains an empty or duplicate early cookie name")
-		}
-		for _, earlyCookieName := range request.EarlyCookieNames {
-			if slices.Contains(request.CookieNames, earlyCookieName) {
-				return 0, E.New("openconnect cookie browser request repeats an early cookie in its final cookie names")
-			}
-		}
-		return browserAuthenticationModeCookies, nil
-	}
-	if request.FinalURL != "" || len(request.CallbackURLPrefixes) != 0 || len(request.CookieNames) != 0 || len(request.EarlyCookieNames) != 0 {
-		return 0, E.New("openconnect header browser request contains fields from another completion mode")
-	}
-	if invalidStringList(request.HeaderNames, true) {
-		return 0, E.New("openconnect header browser request contains an empty or duplicate header name")
-	}
-	return browserAuthenticationModeHeaders, nil
-}
-
-func validateBrowserResponse(
-	request *BrowserRequest,
-	mode browserAuthenticationMode,
-	response AuthResponse,
-) error {
+func validateBrowserResponse(request *BrowserRequest, response AuthResponse) error {
 	if response.Form != nil || response.Browser == nil {
 		return ErrInvalidAuthResponse
 	}
 	result := response.Browser
-	switch mode {
-	case browserAuthenticationModeCallback:
+	switch {
+	case request.Callback != nil:
 		if result.FinalURL == "" || len(result.Cookies) != 0 || len(result.Header) != 0 {
 			return ErrInvalidBrowserAuthentication
 		}
-		for _, prefix := range request.CallbackURLPrefixes {
+		for _, prefix := range request.Callback.Prefixes {
 			if strings.HasPrefix(result.FinalURL, prefix) {
 				return nil
 			}
 		}
 		return E.Errors(ErrInvalidBrowserAuthentication, E.New("browser callback URL did not match an accepted prefix"))
-	case browserAuthenticationModeCookies:
+	case request.Cookies != nil:
 		if result.FinalURL == "" && len(result.Header) == 0 && len(result.Cookies) == 1 {
 			earlyCookie := result.Cookies[0]
-			if earlyCookie.Value != "" && slices.Contains(request.EarlyCookieNames, earlyCookie.Name) {
+			if earlyCookie.Value != "" && slices.Contains(request.Cookies.EarlyNames, earlyCookie.Name) {
 				return nil
 			}
 		}
-		if result.FinalURL != request.FinalURL || len(result.Cookies) == 0 || len(result.Header) != 0 {
+		if result.FinalURL != request.Cookies.FinalURL || len(result.Cookies) == 0 || len(result.Header) != 0 {
 			return ErrInvalidBrowserAuthentication
 		}
 		seenCookieNames := make(map[string]struct{}, len(result.Cookies))
 		for _, cookie := range result.Cookies {
-			if cookie.Name == "" || cookie.Value == "" || !slices.Contains(request.CookieNames, cookie.Name) {
+			if cookie.Name == "" || cookie.Value == "" || !slices.Contains(request.Cookies.Names, cookie.Name) {
 				return E.Errors(ErrInvalidBrowserAuthentication, E.New("browser result contains an unrequested cookie"))
 			}
 			if _, exists := seenCookieNames[cookie.Name]; exists {
@@ -450,13 +393,13 @@ func validateBrowserResponse(
 			seenCookieNames[cookie.Name] = struct{}{}
 		}
 		return nil
-	case browserAuthenticationModeHeaders:
+	case request.Headers != nil:
 		if result.FinalURL != "" || len(result.Cookies) != 0 || len(result.Header) == 0 {
 			return ErrInvalidBrowserAuthentication
 		}
 		seenHeaderNames := make(map[string]struct{}, len(result.Header))
 		for headerName := range result.Header {
-			if !containsFold(request.HeaderNames, headerName) {
+			if !containsFold(request.Headers.Required, headerName) && !containsFold(request.Headers.Alternatives, headerName) {
 				return E.Errors(ErrInvalidBrowserAuthentication, E.New("browser result contains an unrequested header"))
 			}
 			normalizedHeaderName := strings.ToLower(headerName)
@@ -469,20 +412,6 @@ func validateBrowserResponse(
 	default:
 		return ErrInvalidBrowserAuthentication
 	}
-}
-
-func invalidStringList(values []string, fold bool) bool {
-	for valueIndex, value := range values {
-		if value == "" {
-			return true
-		}
-		for previousIndex := range valueIndex {
-			if values[previousIndex] == value || (fold && strings.EqualFold(values[previousIndex], value)) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func containsFold(values []string, target string) bool {
@@ -526,10 +455,22 @@ func cloneBrowserRequest(request *BrowserRequest) *BrowserRequest {
 		return nil
 	}
 	cloned := *request
-	cloned.CallbackURLPrefixes = append([]string(nil), request.CallbackURLPrefixes...)
-	cloned.CookieNames = append([]string(nil), request.CookieNames...)
-	cloned.EarlyCookieNames = append([]string(nil), request.EarlyCookieNames...)
-	cloned.HeaderNames = append([]string(nil), request.HeaderNames...)
+	if callback := request.Callback; callback != nil {
+		cloned.Callback = &BrowserCallback{Prefixes: slices.Clone(callback.Prefixes)}
+	}
+	if cookies := request.Cookies; cookies != nil {
+		cloned.Cookies = &BrowserCookies{
+			FinalURL:   cookies.FinalURL,
+			Names:      slices.Clone(cookies.Names),
+			EarlyNames: slices.Clone(cookies.EarlyNames),
+		}
+	}
+	if headers := request.Headers; headers != nil {
+		cloned.Headers = &BrowserHeaders{
+			Required:     slices.Clone(headers.Required),
+			Alternatives: slices.Clone(headers.Alternatives),
+		}
+	}
 	return &cloned
 }
 

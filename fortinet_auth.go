@@ -498,8 +498,8 @@ func (a *fortinetAuthentication) beginSAMLAuthentication(browserURL *url.URL) (o
 	return nil, &authenticationRequest{
 		FormID: "_saml",
 		Browser: &BrowserRequest{
-			URL:                 browserURL.String(),
-			CallbackURLPrefixes: []string{"http://127.0.0.1:"},
+			URL:      browserURL.String(),
+			Callback: &BrowserCallback{Prefixes: []string{"http://127.0.0.1:"}},
 		},
 	}, nil
 }
