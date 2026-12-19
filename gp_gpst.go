@@ -111,6 +111,7 @@ func (c *gpstChannel) Start() error {
 		return ErrClientClosed
 	}
 	c.connection = connection
+	c.keepalive.markReceived(connection)
 	c.waitGroup.Add(2)
 	c.ready.Store(true)
 	c.lifecycleAccess.Unlock()
@@ -363,7 +364,7 @@ func (c *gpstChannel) readLoop() {
 			c.finishRead(err)
 			return
 		}
-		c.keepalive.markReceived()
+		c.keepalive.markReceived(connection)
 		switch etherType {
 		case 0:
 			packetBuffer.Release()

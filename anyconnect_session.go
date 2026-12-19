@@ -128,6 +128,7 @@ func (s *anyConnectCSTPSession) Start() error {
 		return ErrClientClosed
 	}
 	s.started = true
+	s.keepalive.markReceived(s.transport.connection)
 	s.active.Store(true)
 	workerCount := 2
 	if s.dtlsNegotiation != nil {
@@ -263,6 +264,7 @@ func (s *anyConnectCSTPSession) Close() error {
 		var disconnectErr error
 		s.lifecycleAccess.Lock()
 		alreadyClosed := s.closed
+		s.closed = true
 		s.lifecycleAccess.Unlock()
 		if !alreadyClosed && s.ready.Load() {
 			deadlineErr := s.transport.connection.SetWriteDeadline(time.Now().Add(cstpDisconnectWriteTimeout))
@@ -326,7 +328,11 @@ func (s *anyConnectCSTPSession) readLoop() {
 			}
 			return
 		}
-		s.keepalive.markReceived()
+		s.lifecycleAccess.Lock()
+		if !s.closed {
+			s.keepalive.markReceived(s.transport.connection)
+		}
+		s.lifecycleAccess.Unlock()
 		switch packetType {
 		case cstpPacketDPDRequest:
 			packetBuffer.Release()
@@ -554,7 +560,12 @@ func (s *anyConnectCSTPSession) terminate(err error) {
 		if dtlsChannel != nil {
 			closeErr = dtlsChannel.Close()
 		}
-		connectionCloseErr := s.transport.connection.Close()
+		var connectionCloseErr error
+		if timeout, loaded := E.Cast[E.TimeoutError](err); loaded && timeout.Timeout() {
+			connectionCloseErr = s.transport.connection.NetConn().Close()
+		} else {
+			connectionCloseErr = s.transport.connection.Close()
+		}
 		if connectionCloseErr != nil && !E.IsClosed(connectionCloseErr) {
 			closeErr = E.Append(closeErr, connectionCloseErr, func(cause error) error {
 				return E.Cause(cause, "close CSTP connection")

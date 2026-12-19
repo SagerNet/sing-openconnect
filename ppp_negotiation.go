@@ -209,6 +209,10 @@ func (l *pppLink) handleFrame(generation uint64, frame *buf.Buffer) error {
 	default:
 		outbound, err = l.protocolRejectionLocked(protocol, payload)
 	}
+	if !carrier.datagram && l.config.EchoInterval > 0 && (l.phase == pppLinkPhaseNetwork || l.networkPending) {
+		timeout := time.Duration(l.config.EchoFailures+1) * l.config.EchoInterval
+		_ = carrier.connection.SetWriteDeadline(l.lastReceived.Add(timeout))
+	}
 	l.access.Unlock()
 	if err != nil {
 		if E.IsMulti(err, ErrSessionRejected, ErrProtocolNotSupported) {

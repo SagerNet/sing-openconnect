@@ -1,6 +1,7 @@
 package openconnect
 
 import (
+	"net"
 	"sync/atomic"
 	"time"
 )
@@ -37,8 +38,12 @@ func newCSTPKeepaliveState(dpd time.Duration, keepalive time.Duration, rekey tim
 	}
 }
 
-func (s *cstpKeepaliveState) markReceived() {
-	s.lastReceive.Store(int64(time.Since(s.origin)))
+func (s *cstpKeepaliveState) markReceived(connection net.Conn) {
+	now := time.Now()
+	s.lastReceive.Store(int64(now.Sub(s.origin)))
+	if s.dpd > 0 {
+		_ = connection.SetWriteDeadline(now.Add(2 * s.dpd))
+	}
 }
 
 func (s *cstpKeepaliveState) markTransmitted() {
