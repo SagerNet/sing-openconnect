@@ -9,11 +9,13 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 
 	"golang.org/x/net/publicsuffix"
@@ -97,7 +99,7 @@ type f5SessionSnapshot struct {
 
 func (f *f5Frontend) BeginAuthentication(attempt *authenticationAttempt) authContinuation {
 	f.profile.network.httpTransport.CloseIdleConnections()
-	serverURL := cloneF5URL(f.profile.serverURL)
+	serverURL := f.profile.serverURL
 	directCookie := attempt.cookie
 	if directCookie != "" {
 		jar, values, directErr := newDirectCookieJar(serverURL, directCookie, "MRHSession")
@@ -105,17 +107,9 @@ func (f *f5Frontend) BeginAuthentication(attempt *authenticationAttempt) authCon
 		if directErr == nil && mrhSession == "" {
 			directErr = E.New("direct cookie does not contain MRHSession")
 		}
-		f5ST := values["F5_ST"]
 		return &completedAuthentication{
-			session: &f5SessionState{
-				frontend:                 f,
-				serverURL:                serverURL,
-				jar:                      jar,
-				mrhSession:               mrhSession,
-				f5ST:                     f5ST,
-				authenticationExpiration: parseF5AuthenticationExpiration(f5ST),
-			},
-			err: directErr,
+			session: f.newSession(serverURL, jar, netip.Addr{}, mrhSession, values["F5_ST"]),
+			err:     directErr,
 		}
 	}
 	jar, initializationErr := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
@@ -125,7 +119,7 @@ func (f *f5Frontend) BeginAuthentication(attempt *authenticationAttempt) authCon
 		initializationErr: initializationErr,
 		httpClient:        authenticationClient,
 		jar:               jar,
-		currentURL:        serverURL,
+		currentURL:        cloneF5URL(serverURL),
 		attempt:           attempt,
 	}
 }
@@ -192,6 +186,9 @@ func (a *f5Authentication) Advance(
 		}
 		return a.doAuthenticationExchange(ctx, http.MethodGet, a.currentURL, "")
 	}
+	if response != nil && response.BrowserResult != nil {
+		return a.completeSAMLAuthentication(response.BrowserResult)
+	}
 	if response == nil || currentForm == nil {
 		return nil, nil, E.Extend(ErrProtocolNotSupported, "missing F5 authentication form response")
 	}
@@ -257,15 +254,7 @@ func (a *f5Authentication) doAuthenticationExchange(
 			a.currentAddress = httpResponse.address
 		}
 		a.access.Unlock()
-		state, cookieErr := a.sessionFromCookies(httpResponse.requestURL)
-		if cookieErr != nil {
-			return nil, nil, cookieErr
-		}
-		if state != nil {
-			a.access.Lock()
-			a.completed = true
-			a.currentForm = nil
-			a.access.Unlock()
+		if state := a.sessionFromCookies(httpResponse.requestURL); state != nil {
 			return state, nil, nil
 		}
 		locationHeader := httpResponse.header.Get("Location")
@@ -277,6 +266,9 @@ func (a *f5Authentication) doAuthenticationExchange(
 			validationErr := validateHTTPSRequestURL(location)
 			if validationErr != nil {
 				return nil, nil, markTerminal(validationErr)
+			}
+			if location.Query().Get("SAMLRequest") != "" {
+				return a.beginSAMLAuthentication()
 			}
 			if !sameEndpoint(httpResponse.requestURL, location) {
 				resetErr := a.resetAuthenticationJar()
@@ -381,6 +373,11 @@ func (a *f5Authentication) authenticationRequestFromDocument(
 	if parseErr != nil {
 		return nil, nil, markTerminal(parseErr)
 	}
+	if form != nil && form.html && slices.ContainsFunc(form.fields, func(field f5AuthenticationField) bool {
+		return field.name == "SAMLRequest" && field.value != ""
+	}) {
+		return a.beginSAMLAuthentication()
+	}
 	for _, warning := range warnings {
 		if a.frontend.profile.logger != nil {
 			a.frontend.profile.logger.WarnContext(a.frontend.profile.ctx, warning)
@@ -464,17 +461,42 @@ func (a *f5Authentication) buildAuthenticationRequestLocked(
 	return request
 }
 
-func (a *f5Authentication) sessionFromCookies(requestURL *url.URL) (*f5SessionState, error) {
+func (a *f5Authentication) beginSAMLAuthentication() (obtainedSession, *authenticationRequest, error) {
+	if a.frontend.profile.externalAuthDisabled {
+		return nil, nil, markTerminal(E.Extend(ErrProtocolNotSupported, "gateway requested disabled external authentication"))
+	}
+	return nil, &authenticationRequest{
+		FormID: "_saml",
+		Browser: &BrowserRequest{
+			URL:     a.frontend.profile.serverURL.String(),
+			Cookies: &BrowserCookies{Names: []string{"MRHSession", "F5_ST"}},
+		},
+	}, nil
+}
+
+func (a *f5Authentication) completeSAMLAuthentication(result *BrowserResult) (obtainedSession, *authenticationRequest, error) {
+	if err := a.resetAuthenticationJar(); err != nil {
+		return nil, nil, markTerminal(err)
+	}
+	serverURL := a.frontend.profile.serverURL
+	a.jar.SetCookies(serverURL, common.Map(result.Cookies, func(cookie BrowserCookie) *http.Cookie {
+		return &http.Cookie{Name: cookie.Name, Value: cookie.Value, Path: "/", Secure: true}
+	}))
 	a.access.Lock()
-	jar := a.jar
-	acceptedAddress := a.currentAddress
+	a.currentAddress = netip.Addr{}
 	a.access.Unlock()
-	if jar == nil {
-		return nil, nil
+	return a.sessionFromCookies(serverURL), nil, nil
+}
+
+func (a *f5Authentication) sessionFromCookies(requestURL *url.URL) *f5SessionState {
+	a.access.Lock()
+	defer a.access.Unlock()
+	if a.jar == nil {
+		return nil
 	}
 	var mrhSession string
 	var f5ST string
-	for _, cookie := range jar.Cookies(requestURL) {
+	for _, cookie := range a.jar.Cookies(requestURL) {
 		switch cookie.Name {
 		case "MRHSession":
 			mrhSession = cookie.Value
@@ -483,17 +505,23 @@ func (a *f5Authentication) sessionFromCookies(requestURL *url.URL) (*f5SessionSt
 		}
 	}
 	if mrhSession == "" || f5ST == "" {
-		return nil, nil
+		return nil
 	}
+	a.completed = true
+	a.currentForm = nil
+	return a.frontend.newSession(requestURL, a.jar, a.currentAddress, mrhSession, f5ST)
+}
+
+func (f *f5Frontend) newSession(serverURL *url.URL, jar http.CookieJar, address netip.Addr, mrhSession, f5ST string) *f5SessionState {
 	return &f5SessionState{
-		frontend:                 a.frontend,
-		serverURL:                cloneF5URL(requestURL),
-		peer:                     pinnedPeer{address: acceptedAddress},
+		frontend:                 f,
+		serverURL:                cloneF5URL(serverURL),
+		peer:                     pinnedPeer{address: address},
 		jar:                      jar,
 		mrhSession:               mrhSession,
 		f5ST:                     f5ST,
 		authenticationExpiration: parseF5AuthenticationExpiration(f5ST),
-	}, nil
+	}
 }
 
 func (a *f5Authentication) resetAuthenticationJar() error {

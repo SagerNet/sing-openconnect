@@ -379,7 +379,10 @@ func validateBrowserResponse(request *BrowserRequest, response AuthResponse) err
 				return nil
 			}
 		}
-		if result.FinalURL != request.Cookies.FinalURL || len(result.Cookies) == 0 || len(result.Header) != 0 {
+		if request.Cookies.FinalURL != "" && result.FinalURL != request.Cookies.FinalURL {
+			return ErrInvalidBrowserAuthentication
+		}
+		if len(result.Cookies) != len(request.Cookies.Names) || len(result.Header) != 0 {
 			return ErrInvalidBrowserAuthentication
 		}
 		seenCookieNames := make(map[string]struct{}, len(result.Cookies))
